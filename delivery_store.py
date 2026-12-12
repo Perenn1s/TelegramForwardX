@@ -42,7 +42,13 @@ class DeliveryStore:
         self.db.row_factory = sqlite3.Row
         if read_only:
             return
-        self.db.execute("PRAGMA journal_mode=WAL")
+        # A rollback journal exists only while a change is being written, so a
+        # cloud-synced state folder holds just this one file while MemeBot
+        # waits. WAL mode (used before) keeps a -shm index mapped and locked as
+        # long as the database is open, which OneDrive can never upload. An
+        # older WAL database is folded back here; if a --status reader holds it
+        # open just now, SQLite keeps WAL and the next start converts it.
+        self.db.execute("PRAGMA journal_mode=DELETE")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS cursors (
@@ -71,16 +77,6 @@ class DeliveryStore:
 
     def close(self):
         self.db.close()
-
-    def checkpoint(self):
-        """Move committed WAL pages into the database and empty the WAL file.
-
-        Best effort: a busy reader only postpones it; nothing is lost.
-        """
-        try:
-            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-        except sqlite3.OperationalError:
-            pass
 
     def recover(self):
         with self.db:

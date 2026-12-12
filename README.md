@@ -71,7 +71,7 @@ login_timeout_seconds = 900
 
 - Telegram 会话 `meme_bot_session.session`：Telethon 默认大约每分钟就提交一次（刷新已缓存聊天的时间戳、保存更新状态），在 OneDrive 中会导致这个文件和旁边的 `-journal` 不停变化、持续上传。现在运行时只在内存中使用会话，文件只在登录信息变化时（新密钥、切换数据中心）立即写回；已缓存的聊天真正有变化时，最多每小时写回一次，Telegram 正常断开时再写一次。写回时先写临时文件再整体替换，不会留下半个文件。空密钥永远不会覆盖原文件，因此不会因此掉线。
 - `state/x-browser-account.json` 只在账号变化时重写。
-- 一批帖子发完、队列空闲时，`deliveries.sqlite3-wal` 会并回数据库并清空，同步目录随即恢复平静。
+- 投递记录 `state/deliveries.sqlite3` 使用 SQLite 普通的回滚日志：只有写入的一瞬间才会出现 `-journal`，等待新消息时目录里只有这一个文件，每次提交仍会写入磁盘。以前的 WAL 模式会在运行期间一直占用并锁住 `deliveries.sqlite3-shm`，OneDrive 无法读取它，会一直显示“同步挂起”。旧版本留下的 WAL 数据库会在下次启动时自动并回，`-wal` 和 `-shm` 随之消失，数据不变。
 
 体积大、变化快的数据只放在每台电脑自己的 `%LOCALAPPDATA%\MemeBot`，不会被同步：
 
