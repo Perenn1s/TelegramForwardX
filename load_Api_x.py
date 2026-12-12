@@ -9,6 +9,7 @@ import sys
 from telethon import TelegramClient
 
 from proxy_settings import resolve_proxy
+from telegram_session import SyncFriendlySession
 
 BASE_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
 
@@ -22,8 +23,10 @@ def read_config():
 
 
 def create_telegram(config, proxy=None):
+    # The session file sits in the (maybe cloud-synced) program folder, so it
+    # is written only when the login or the cached chats actually change.
     return TelegramClient(
-        os.path.join(BASE_DIR, "meme_bot_session"),
+        SyncFriendlySession(os.path.join(BASE_DIR, "meme_bot_session.session")),
         config.getint("Telegram", "Telegram_API_ID"),
         config.get("Telegram", "Telegram_API_HASH"),
         proxy=proxy.telegram() if proxy else None,
