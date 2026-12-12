@@ -12,11 +12,13 @@ import socket
 import subprocess
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from playwright.async_api import async_playwright
 
-from browser_publisher import BrowserPublisher, BrowserSettings, BrowserAttention, PostLimitReached, composer_text_matches
+from browser_publisher import (BrowserPublisher, BrowserSettings, BrowserAttention, ComposerNotReady, PostLimitReached,
+                               composer_text_matches, timeout_reason)
+from local_storage import DIAGNOSTICS_KEEP, diagnostics_dir, prune_diagnostics
 from manual_browser import browser_executable, current_endpoint, open_browser, saved_endpoint
 
 
@@ -68,6 +70,82 @@ class ComposerTextTests(unittest.TestCase):
                                  ('cat', 'cat #猫猫'), ('', '\n')]:
             with self.subTest(actual=actual, expected=expected):
                 self.assertFalse(composer_text_matches(actual, expected))
+
+
+class PublisherHousekeepingTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        (self.directory / "state").mkdir()
+        self.publisher = BrowserPublisher(self.directory, BrowserSettings(timeout_seconds=1))
+
+    def connect(self):
+        self.publisher.page = Mock(is_closed=Mock(return_value=False))
+        self.publisher.close_browser = AsyncMock(side_effect=lambda **_: setattr(self.publisher, "page", None))
+        self.publisher.start = AsyncMock()
+        self.publisher.close = AsyncMock()
+
+    async def test_requested_restart_closes_and_reopens_browser_once(self):
+        self.connect()
+        self.publisher.request_restart()
+        await self.publisher.ensure_ready()
+        self.publisher.close_browser.assert_awaited_once_with(wait_for_exit=True)
+        self.publisher.start.assert_awaited_once()
+        self.assertFalse(self.publisher.restart_requested)
+
+    async def test_restart_never_closes_a_tab_kept_for_review(self):
+        self.connect()
+        self.publisher.keep_page = True
+        self.publisher.request_restart()
+        await self.publisher.ensure_ready()
+        self.publisher.close_browser.assert_not_awaited()
+        self.publisher.start.assert_not_awaited()
+
+    async def test_reopened_browser_clears_pending_restart(self):
+        self.publisher.start = AsyncMock()
+        self.publisher.close = AsyncMock()
+        self.publisher.request_restart()
+        await self.publisher.ensure_ready()  # Disconnected: it opens fresh anyway.
+        self.publisher.start.assert_awaited_once()
+        self.assertFalse(self.publisher.restart_requested)
+
+    async def test_pinned_account_file_is_rewritten_only_when_it_changes(self):
+        link = Mock(wait_for=AsyncMock(), get_attribute=AsyncMock(return_value="/example_user"))
+        self.publisher.page = Mock(locator=Mock(return_value=link))
+        await self.publisher.check_account(bind=True)
+        account = self.directory / "state" / "x-browser-account.json"
+        self.assertEqual(account.read_text(encoding="utf-8"), '{"username": "example_user"}')
+        os.utime(account, ns=(10 ** 15, 10 ** 15))
+        await self.publisher.check_account(bind=True)
+        self.assertEqual(account.stat().st_mtime_ns, 10 ** 15)
+        link.get_attribute.return_value = "/Example_User"  # Handle case changed on X.
+        await self.publisher.check_account(bind=True)
+        self.assertEqual(account.read_text(encoding="utf-8"), '{"username": "Example_User"}')
+
+    def test_timeout_reason_names_the_covering_element(self):
+        error = ("Locator.click: Timeout 2000ms exceeded.\nCall log:\n"
+                 "  - waiting for locator('[data-testid=\"tweetButton\"]')\n"
+                 "    - element is visible, enabled and stable\n"
+                 "    - <div role=\"listbox\" id=\"typeaheadDropdownWrapped-7\"></div> intercepts pointer events\n"
+                 "  - retrying click action\n")
+        self.assertEqual(timeout_reason(error),
+                         '<div role="listbox" id="typeaheadDropdownWrapped-7"></div> intercepts pointer events')
+        self.assertEqual(timeout_reason("Timeout 45000ms exceeded."), "")
+
+    def test_only_newest_own_screenshots_are_kept(self):
+        # Own local folder: browser tests in this run leave real screenshots.
+        local = self.directory / "local"
+        self.enterContext(patch.dict(os.environ, {"MEMEBOT_LOCAL_DIR": str(local)}))
+        folder = diagnostics_dir()
+        self.assertEqual(folder, local / "diagnostics")
+        names = [f"202612{day:02d}-120000-checking-post-button.png" for day in range(1, DIAGNOSTICS_KEEP + 6)]
+        for name in names:
+            (folder / name).write_bytes(b"png")
+        (folder / "notes.txt").write_text("user file", encoding="utf-8")
+        prune_diagnostics()
+        kept = sorted(entry.name for entry in folder.iterdir())
+        self.assertEqual(kept, sorted(names[-DIAGNOSTICS_KEEP:] + ["notes.txt"]))
 
 
 @unittest.skipUnless(os.environ.get("MEMEBOT_BROWSER_TESTS") == "1", "Set MEMEBOT_BROWSER_TESTS=1 for local browser integration tests")
@@ -433,6 +511,55 @@ class BrowserUITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.page.locator('[contenteditable]').inner_text(), '')
         self.assertFalse(self.publisher.prepared)
         self.assertEqual(await self.clicks(), 0)
+
+    async def test_hashtag_list_opening_during_post_check_is_dismissed(self):
+        # Live: "#传菜" waited behind X's hashtag list for 40 minutes. The list
+        # opened only after the typing check's 3 s wait (a slow search) and
+        # then covered Post for the whole single 45 s trial click.
+        self.publisher = BrowserPublisher(self.directory.name, BrowserSettings(
+            expected_username="example_user", timeout_seconds=8, upload_timeout_seconds=1))
+        self.publisher.page = self.page
+        self.html = FIXTURE.replace('</script>', '''
+          const editor=document.querySelector('[contenteditable]');
+          editor.addEventListener('input', ()=>setTimeout(()=>{
+            editor.setAttribute('aria-controls','typeaheadDropdownWrapped-7');
+            const cover=document.createElement('div'); cover.id='typeaheadDropdownWrapped-7';
+            cover.setAttribute('role','listbox');
+            cover.style='position:fixed;inset:0;z-index:9999';
+            document.body.append(cover);
+          }, 3600), {once: true});
+          document.addEventListener('keydown', e=>{
+            if(e.key==='Tab') document.querySelector('#typeaheadDropdownWrapped-7')?.remove();
+          });
+        </script>''')
+        path = Path(self.directory.name) / 'photo.jpg'
+        path.write_bytes(b'local fixture')
+        await self.publisher.prepare('#传菜', path)
+        self.assertTrue(self.publisher.prepared)
+        self.assertEqual(await self.page.locator('[contenteditable]').inner_text(), '#传菜')
+        self.assertEqual(await self.clicks(), 0)
+        self.assertEqual(await self.publisher.submit(), '123')
+        self.assertEqual(await self.clicks(), 1)
+
+    async def test_not_ready_error_names_blocker_and_keeps_local_screenshot(self):
+        self.html = FIXTURE.replace('</body>', '<div id="mystery-sheet" style="position:fixed;inset:0;z-index:9999"></div></body>')
+        with self.assertRaises(ComposerNotReady) as caught:
+            await self.publisher.prepare('caption')
+        message = str(caught.exception)
+        self.assertIn('mystery-sheet', message)
+        self.assertIn('intercepts pointer events', message)
+        shot = Path(message.split('Screenshot: ')[1])
+        self.assertTrue(shot.is_file())
+        self.assertEqual(shot.parent, diagnostics_dir())
+        self.assertEqual(await self.clicks(), 0)
+
+    async def test_missing_composer_releases_tab_for_a_browser_restart(self):
+        self.html = FIXTURE.replace('tweetTextarea_0', 'not-ready')
+        with self.assertRaises(ComposerNotReady) as caught:
+            await self.publisher.prepare('caption')
+        self.assertFalse(self.publisher.keep_page)
+        self.assertEqual(caught.exception.stage, 'waiting for visible composer editor')
+        self.assertTrue(Path(str(caught.exception).split('Screenshot: ')[1]).is_file())
 
     async def test_unknown_overlay_blocks_before_prepared_and_never_clicks(self):
         self.html = FIXTURE.replace('</body>', '<div style="position:fixed;inset:0;z-index:9999"></div></body>')

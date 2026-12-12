@@ -27,6 +27,8 @@ from runtime_logging import configure_logging
 log = logging.getLogger(__name__)
 # X does not say when its daily limit resets; the queue waits in order.
 POST_LIMIT_RETRY_SECONDS = 3600
+# After this many not-ready attempts in a row, retry in a fresh browser.
+RESTART_BROWSER_EVERY = 3
 
 
 class NeedsAttention(RuntimeError):
@@ -119,10 +121,13 @@ class Forwarder:
         if isinstance(error, ComposerNotReady):
             # X loaded too slowly (e.g. right after launch); nothing was typed
             # or clicked, so retrying later cannot duplicate a post.
-            delay = failure_delay(error, job['attempts'] + 1)
+            attempt = job['attempts'] + 1
+            delay = failure_delay(error, attempt)
             self.store.update(job, 'pending', error=error, next_attempt=time.time() + delay)
             log.warning('Delivery %s saved: X was not ready before posting (nothing was posted). '
-                        'Retrying in %ss.', key, delay)
+                        'Retrying in %ss. %s', key, delay, error)
+            if attempt % RESTART_BROWSER_EVERY == 0:
+                self.publisher.request_restart()
             return
         if isinstance(error, BrowserAttention):
             self.store.update(job, "failed", error=error)
@@ -231,6 +236,9 @@ class Forwarder:
                 if self.sent_since_idle and not self.store.has_pending(self.channel_id):
                     await self.publisher.close_idle()
                     self.sent_since_idle = False
+                    # Fold the burst's journal into the database file so the
+                    # (maybe cloud-synced) state folder settles until next time.
+                    self.store.checkpoint()
                 await wait_signal(self.wake, 30)
             elif job["next_attempt"] > time.time():
                 await wait_signal(self.wake, min(30, job["next_attempt"] - time.time()))

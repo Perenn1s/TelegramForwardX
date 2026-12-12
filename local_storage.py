@@ -1,13 +1,15 @@
 """Per-machine runtime data, kept outside the (possibly cloud-synced) program folder.
 
 The program folder holds only small shared files: the EXE, config.ini, the
-Telegram session, the delivery journal, logs and the pinned X account. Bulky or
-fast-changing data lives under %LOCALAPPDATA%\\MemeBot on each computer:
+Telegram session (rewritten only when the login or cached chats change, see
+telegram_session.py), the delivery journal, logs and the pinned X account.
+Bulky or fast-changing data lives under %LOCALAPPDATA%\\MemeBot on each computer:
 
 * the dedicated browser profile, whose X offline cache is rebuilt (~150 MB) on
   every launch and is cleared before the next one;
 * the browser's local control endpoint;
-* media downloaded from Telegram while one post is being prepared.
+* media downloaded from Telegram while one post is being prepared;
+* screenshots of X taken when it was not ready to post (newest few only).
 
 Every deletion in this module is guarded: only known names, only inside an
 expected root, never through a symlink/junction, only while nothing uses it,
@@ -71,6 +73,26 @@ def media_temp_dir():
     path = local_root() / "tmp"
     path.mkdir(exist_ok=True)
     return path
+
+
+DIAGNOSTIC = re.compile(r"^\d{8}-\d{6}-[a-z-]{1,60}\.png$")
+DIAGNOSTICS_KEEP = 20
+
+
+def diagnostics_dir():
+    """Screenshots taken when X was not ready to post; local, never synced."""
+    path = local_root() / "diagnostics"
+    path.mkdir(exist_ok=True)
+    return path
+
+
+def prune_diagnostics(keep=DIAGNOSTICS_KEEP):
+    """Keep the newest screenshots; only files named like MemeBot's own."""
+    folder = diagnostics_dir()
+    shots = sorted((entry for entry in folder.iterdir()
+                    if DIAGNOSTIC.match(entry.name) and entry.is_file() and not is_link(entry)),
+                   key=lambda entry: entry.name, reverse=True)
+    return sum(remove_tree(entry, folder) for entry in shots[keep:])
 
 
 @contextmanager
@@ -439,6 +461,11 @@ def storage_report(base_dir, settings=None):
     media = path_size(media_temp_dir())
     if media:
         lines.append(f"  media being prepared or left over: {mb(media)}")
+    shots = root / "diagnostics"
+    if shots.is_dir() and not is_link(shots):
+        count = sum(1 for entry in shots.iterdir() if DIAGNOSTIC.match(entry.name))
+        if count:
+            lines.append(f"  screenshots from times X was not ready: {count}, {mb(path_size(shots))} ({shots})")
     unknown = []
     if state.is_dir():
         for entry in state.iterdir():

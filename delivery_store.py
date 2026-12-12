@@ -72,6 +72,16 @@ class DeliveryStore:
     def close(self):
         self.db.close()
 
+    def checkpoint(self):
+        """Move committed WAL pages into the database and empty the WAL file.
+
+        Best effort: a busy reader only postpones it; nothing is lost.
+        """
+        try:
+            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        except sqlite3.OperationalError:
+            pass
+
     def recover(self):
         with self.db:
             # This old limit check ran before any upload or publish click.

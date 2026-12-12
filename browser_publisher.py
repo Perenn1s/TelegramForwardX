@@ -8,12 +8,13 @@ import logging
 import os
 from pathlib import Path
 import re
+import time
 from urllib.parse import urlsplit
 
 from playwright.async_api import async_playwright, Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, expect
-from manual_browser import (ZERO_CACHE_ARGS, profile_directory, prune_everything, reclaim_profile_space,
+from manual_browser import (ZERO_CACHE_ARGS, port_in_use, profile_directory, prune_everything, reclaim_profile_space,
                             saved_endpoint, open_browser)
-from local_storage import migrate_legacy_storage
+from local_storage import diagnostics_dir, migrate_legacy_storage, profile_in_use, prune_diagnostics
 
 log = logging.getLogger(__name__)
 PROFILE_LINK = '[data-testid="AppTabBar_Profile_Link"]'
@@ -33,6 +34,14 @@ STATUS_PATH = re.compile(r"^/([A-Za-z0-9_]{1,15})/status/(\d+)(?:/.*)?$")
 TRAILING_TAG = re.compile(r'[#@＃][^\s#@＃]+$')
 TYPEAHEAD = re.compile(r'^typeahead')
 TYPEAHEAD_WAIT_MS = 3000
+# Post is re-checked in short slices so suggestions that open late (a slow
+# hashtag search) are closed instead of blocking one long check.
+POST_CHECK_SLICE_MS = 2000
+# Lines of Playwright's call log that say what kept an element from being used.
+BLOCKER = re.compile(r"intercepts pointer events|not visible|not enabled|not stable|outside of the viewport"
+                     r"|detached|waiting for")
+# A browser that has closed needs a moment to release its port and profile.
+BROWSER_EXIT_SECONDS = 20
 # X moves the profile link (our account check) into "More" in short or narrow
 # windows, e.g. after a monitor sleeps and Windows shrinks the window. Managed
 # mode already launches at this size.
@@ -57,6 +66,10 @@ class ComposerNotReady(BrowserAttention):
     Any text or media typed so far was discarded with its tab, so the
     delivery can safely be composed again later.
     """
+
+    def __init__(self, message, *, stage=""):
+        super().__init__(message)
+        self.stage = stage
 
 
 class BrowserUnavailable(BrowserAttention):
@@ -114,6 +127,15 @@ def status_id(href, username):
     return match[2] if match and match[1].lower() == username.lower() else None
 
 
+def timeout_reason(error):
+    """Playwright's last word on why it waited, e.g. which element covers Post."""
+    lines = [line.strip(" -\t") for line in str(error).splitlines()]
+    for line in reversed(lines):
+        if BLOCKER.search(line):
+            return line[:240]
+    return ""
+
+
 def composer_text_matches(actual, expected):
     """An empty contenteditable's placeholder <br> renders as one newline."""
     actual = actual.replace("\r\n", "\n")
@@ -136,6 +158,7 @@ class BrowserPublisher:
         self.seen_statuses = set()
         self.attached_browser = None
         self.keep_page = False
+        self.restart_requested = False
 
     async def start(self, *, allow_login=False):
         self.state_dir.mkdir(exist_ok=True)
@@ -260,9 +283,22 @@ class BrowserPublisher:
         return (self.page is None or self.page.is_closed() or
                 (self.attached_browser is not None and not self.attached_browser.is_connected()))
 
+    def request_restart(self):
+        """Start the next delivery in a freshly launched browser.
+
+        Live, X once stayed unready in one window for hours and posted within
+        seconds after that window was reopened. Nothing typed is kept by then.
+        """
+        self.restart_requested = True
+
     async def ensure_ready(self):
+        if self.restart_requested and not self.is_disconnected() and not (self.keep_page or self.prepared):
+            self.restart_requested = False
+            log.info('Restarting the dedicated browser: X was not ready in it several times in a row.')
+            await self.close_browser(wait_for_exit=True)
         if not self.is_disconnected():
             return
+        self.restart_requested = False
         log.info('Opening the dedicated browser for the next delivery.')
         await self.close()
         await self.start()
@@ -278,15 +314,16 @@ class BrowserPublisher:
             raise BrowserAttention("X login expired or a checkpoint appeared. Run MemeBot.exe --login-x.") from error
         if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", path):
             raise BrowserAttention("Cannot identify the active X account; website layout may have changed.")
-        pinned = self.settings.expected_username
-        if not pinned and self.account_file.exists():
-            pinned = json.loads(self.account_file.read_text(encoding="utf-8"))["username"]
+        stored = (json.loads(self.account_file.read_text(encoding="utf-8"))["username"]
+                  if self.account_file.exists() else "")
+        pinned = self.settings.expected_username or stored
         if pinned and path.lower() != pinned.lower():
             raise BrowserAttention(f"Wrong X account: @{path}; expected @{pinned}. Switch accounts in --login-x.")
         if not pinned and not bind:
             raise BrowserAttention("No publishing account pinned. Run MemeBot.exe --login-x first.")
         self.username = path
-        if bind:
+        if bind and stored != path:
+            # Rewritten only on change: the program folder may be cloud-synced.
             temporary = self.account_file.with_suffix(".tmp")
             temporary.write_text(json.dumps({"username": path}), encoding="utf-8")
             temporary.replace(self.account_file)
@@ -336,10 +373,7 @@ class BrowserPublisher:
             button = composer.locator(POST_BUTTON)
             await expect(button).to_be_enabled(timeout=self.settings.upload_timeout_seconds * 1000)
             stage = 'checking Post button is unobstructed'
-            # Suggestions can open late (e.g. while media uploads); their
-            # transparent backdrop covers Post.
-            await self.dismiss_typeahead(editor)
-            await button.click(trial=True, timeout=self.settings.timeout_seconds * 1000)
+            await self.wait_post_unobstructed(editor, button)
             stage = 'verifying final post content'
             await self.verify_composer_text(editor, text, stage)
             if media_paths:
@@ -348,6 +382,12 @@ class BrowserPublisher:
             await self.check_account()
             self.seen_statuses = await self.visible_statuses()
             self.prepared = True
+        except ComposerNotReady as error:
+            # From open_composer: nothing was typed, so the tab need not be kept
+            # for review (and a browser restart may replace it). Keep a picture.
+            error.args = (error.args[0] + await self.save_diagnostics(error.stage),)
+            self.keep_page = False
+            raise
         except (PlaywrightError, AssertionError) as error:
             if self.is_disconnected():
                 raise BrowserUnavailable(f'Browser/tab closed during {stage}; no publish click was made.') from error
@@ -356,14 +396,57 @@ class BrowserPublisher:
                 # discard our own unsent draft and let the queue retry later.
                 with suppress(PlaywrightError):
                     await self.page.remove_locator_handler(save_dialog)
+                reason = timeout_reason(error)
+                screenshot = await self.save_diagnostics(stage)
                 await self.drop_unsent_page()
-                raise ComposerNotReady(f"X composer/upload did not become ready ({stage}; {type(error).__name__}). "
-                                       "The unsent draft was discarded; no publish click was made.") from error
+                raise ComposerNotReady(f"X composer/upload did not become ready ({stage}; {type(error).__name__}"
+                                       f"{': ' + reason if reason else ''}). "
+                                       "The unsent draft was discarded; no publish click was made." + screenshot,
+                                       stage=stage) from error
             raise BrowserAttention(f"X composer/upload did not become ready ({stage}; {type(error).__name__}). Check the browser for login, "
                                    "media errors or a changed layout; no publish click was made.") from error
         finally:
             with suppress(PlaywrightError):
                 await self.page.remove_locator_handler(save_dialog)
+
+    async def wait_post_unobstructed(self, editor, button):
+        """Trial-click Post in short slices, closing suggestions between them.
+
+        Live: a post whose text was only "#传菜" waited 45 s behind X's
+        hashtag list on every retry for 40 minutes. The list opened after
+        the earlier checks (its search was slow) and covered Post for the
+        whole single trial click. Anything else covering Post still times
+        out here and is reported; nothing is ever clicked for real.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.settings.timeout_seconds
+        while True:
+            await self.dismiss_typeahead(editor)
+            remaining_ms = (deadline - loop.time()) * 1000
+            try:
+                await button.click(trial=True, timeout=max(100, min(POST_CHECK_SLICE_MS, remaining_ms)))
+                return
+            except PlaywrightTimeoutError:
+                if loop.time() >= deadline:
+                    raise
+
+    async def save_diagnostics(self, stage):
+        """Keep a screenshot of what X showed when it was not ready.
+
+        It stays on this computer (never the program folder); only the newest
+        few are kept. Returns text to append to the error, or "".
+        """
+        if self.page is None or self.page.is_closed():
+            return ""
+        slug = re.sub(r"[^a-z]+", "-", (stage or "not-ready").lower()).strip("-")[:60]
+        path = diagnostics_dir() / f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}.png"
+        try:
+            await self.page.screenshot(path=str(path), timeout=5000)
+        except PlaywrightError:
+            return ""
+        with suppress(OSError):
+            await asyncio.to_thread(prune_diagnostics)
+        return f" Screenshot: {path}"
 
     async def dismiss_typeahead(self, editor, *, wait_ms=0):
         """Close hashtag/mention suggestions without accepting one.
@@ -444,10 +527,12 @@ class BrowserPublisher:
                     log.warning('X composer startup timed out (%s); retrying the empty composer once. '
                                 'No text or media entered and no publish click made.', stage)
                     continue
+                reason = timeout_reason(error)
                 raise ComposerNotReady(
-                    f'X composer did not become ready ({stage}; TimeoutError; 2 attempts). '
-                    'No text or media entered and no publish click was made. Check the browser for login or a changed layout.'
-                ) from error
+                    f'X composer did not become ready ({stage}; TimeoutError; 2 attempts'
+                    f'{"; " + reason if reason else ""}). '
+                    'No text or media entered and no publish click was made. Check the browser for login or a changed layout.',
+                    stage=stage) from error
 
     async def verify_composer_text(self, editor, text, stage):
         actual = await editor.inner_text()
@@ -517,6 +602,12 @@ class BrowserPublisher:
         """Called only after durable success and after all saved pending work drains."""
         if self.keep_page or self.prepared or self.context is None:
             return
+        if await self.close_browser():
+            log.info("Saved queue sent; dedicated browser closed. It will reopen for the next delivery.")
+
+    async def close_browser(self, *, wait_for_exit=False):
+        """Close the dedicated browser instance; False if it stayed open."""
+        launched = False
         if self.settings.mode == "manual" and self.attached_browser is not None:
             browser = self.attached_browser
             if browser.is_connected():
@@ -528,6 +619,7 @@ class BrowserPublisher:
                     # selected by executable name or the user's daily browser.
                     session = await asyncio.wait_for(browser.new_browser_cdp_session(), close_timeout)
                     await asyncio.wait_for(session.send("Browser.close"), close_timeout)
+                    launched = True
                 except Exception as error:
                     if not self.is_disconnected():
                         if session is not None:
@@ -535,13 +627,20 @@ class BrowserPublisher:
                                 await asyncio.wait_for(session.detach(), close_timeout)
                         log.warning("Dedicated browser did not close normally (%s); leaving it open. Sent records are unchanged.",
                                     type(error).__name__)
-                        return
+                        return False
+                    launched = True
         # Release the CDP transport after the close request. In Edge, waiting
         # for browser-level disconnection first can keep the process alive even
         # after its pages close. A closed page/transport also permits cleanup
         # when the request loses its reply during shutdown.
         await self.close()
-        log.info("Saved queue sent; dedicated browser closed. It will reopen for the next delivery.")
+        if wait_for_exit and launched:
+            # Reopening at once would find the old port or profile still held.
+            deadline = time.monotonic() + BROWSER_EXIT_SECONDS
+            while time.monotonic() < deadline and (
+                    port_in_use(self.settings.debug_port) or profile_in_use(self.profile_dir)):
+                await asyncio.sleep(0.25)
+        return True
 
     async def close(self):
         if self.settings.mode == "manual":

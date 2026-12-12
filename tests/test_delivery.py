@@ -114,6 +114,27 @@ os._exit(9)
         with self.assertRaises(ValueError):
             store.retry(-1001, 1)
 
+    def test_checkpoint_empties_journal_and_keeps_every_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            store = DeliveryStore(path)
+            try:
+                store.initialize(-1001, 0)
+                for i in range(1, 30):
+                    store.ingest(-1001, message(i))
+                    store.update(store.get(-1001, i), "sent", tweet_id=str(i))
+                wal = path.with_name(path.name + "-wal")
+                self.assertGreater(wal.stat().st_size, 0)
+                store.checkpoint()
+                self.assertEqual(wal.stat().st_size, 0)
+            finally:
+                store.close()
+            reopened = DeliveryStore(path)
+            try:
+                self.assertEqual(reopened.counts(), {"sent": 29})
+            finally:
+                reopened.close()
+
     def test_instance_lock_releases_on_close(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "instance.lock"
@@ -292,6 +313,29 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.publisher.prepare.side_effect = None
         await self.service.process(self.store.get(-1001, 1))
         self.assertEqual(self.store.get(-1001, 1)["state"], "sent")
+
+    async def test_repeated_not_ready_restarts_browser_and_logs_reason(self):
+        # Live: X stayed unready in one window for hours; a reopened window posted.
+        self.publisher.prepare.side_effect = ComposerNotReady(
+            "X composer/upload did not become ready (checking Post button is unobstructed; TimeoutError: "
+            "<div role=\"listbox\"> intercepts pointer events)")
+        self.add_job()
+        for attempt in range(1, 7):
+            with self.assertLogs('forwarder', 'WARNING') as logs:
+                await self.service.process(self.store.get(-1001, 1))
+            self.assertIn('intercepts pointer events', '\n'.join(logs.output))
+            self.assertEqual(self.publisher.request_restart.call_count, attempt // 3)
+        self.assertEqual(self.store.get(-1001, 1)['state'], 'pending')
+        self.publisher.submit.assert_not_awaited()
+
+    async def test_queue_journal_is_folded_back_after_a_burst(self):
+        self.store.checkpoint = Mock(wraps=self.store.checkpoint)
+        await self.service.process(self.add_job())
+        with patch("forwarder.wait_signal", new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.service.run()
+        self.publisher.close_idle.assert_awaited_once()
+        self.store.checkpoint.assert_called_once()
 
     async def test_media_download_failure_retries_without_posting(self):
         self.telegram.get_messages = AsyncMock(side_effect=OSError("offline"))
