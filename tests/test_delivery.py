@@ -114,7 +114,9 @@ os._exit(9)
         with self.assertRaises(ValueError):
             store.retry(-1001, 1)
 
-    def test_checkpoint_empties_journal_and_keeps_every_update(self):
+    def test_waiting_store_leaves_only_its_database_file_and_stays_readable(self):
+        # A WAL -shm index stays locked while the store is open, so OneDrive
+        # would report it pending for as long as MemeBot runs.
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "queue.sqlite3"
             store = DeliveryStore(path)
@@ -123,17 +125,46 @@ os._exit(9)
                 for i in range(1, 30):
                     store.ingest(-1001, message(i))
                     store.update(store.get(-1001, i), "sent", tweet_id=str(i))
-                wal = path.with_name(path.name + "-wal")
-                self.assertGreater(wal.stat().st_size, 0)
-                store.checkpoint()
-                self.assertEqual(wal.stat().st_size, 0)
+                self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["queue.sqlite3"])
+                status = DeliveryStore(path, read_only=True)
+                try:
+                    self.assertEqual(status.counts(), {"sent": 29})
+                finally:
+                    status.close()
+                store.update(store.get(-1001, 29), "uncertain")
             finally:
                 store.close()
             reopened = DeliveryStore(path)
             try:
-                self.assertEqual(reopened.counts(), {"sent": 29})
+                self.assertEqual(reopened.counts(), {"sent": 28, "uncertain": 1})
             finally:
                 reopened.close()
+
+    def test_database_left_in_wal_mode_is_converted_with_every_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            # An older MemeBot used WAL and may have been closed without folding
+            # its last commits back into the database file.
+            script = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('PRAGMA journal_mode=WAL')
+db.execute('PRAGMA wal_autocheckpoint=0')
+db.execute('CREATE TABLE cursors (channel_id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL)')
+db.execute('INSERT INTO cursors VALUES (-1001, 42)')
+db.commit()
+os._exit(9)
+"""
+            result = subprocess.run([sys.executable, "-c", script, str(path)], check=False)
+            self.assertEqual(result.returncode, 9)
+            self.assertGreater(path.with_name(path.name + "-wal").stat().st_size, 0)
+            store = DeliveryStore(path)
+            try:
+                self.assertEqual(store.cursor(-1001), 42)
+                self.assertEqual(store.db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+                self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["queue.sqlite3"])
+            finally:
+                store.close()
 
     def test_instance_lock_releases_on_close(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -327,15 +358,6 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.publisher.request_restart.call_count, attempt // 3)
         self.assertEqual(self.store.get(-1001, 1)['state'], 'pending')
         self.publisher.submit.assert_not_awaited()
-
-    async def test_queue_journal_is_folded_back_after_a_burst(self):
-        self.store.checkpoint = Mock(wraps=self.store.checkpoint)
-        await self.service.process(self.add_job())
-        with patch("forwarder.wait_signal", new=AsyncMock(side_effect=asyncio.CancelledError)):
-            with self.assertRaises(asyncio.CancelledError):
-                await self.service.run()
-        self.publisher.close_idle.assert_awaited_once()
-        self.store.checkpoint.assert_called_once()
 
     async def test_media_download_failure_retries_without_posting(self):
         self.telegram.get_messages = AsyncMock(side_effect=OSError("offline"))

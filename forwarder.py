@@ -236,9 +236,6 @@ class Forwarder:
                 if self.sent_since_idle and not self.store.has_pending(self.channel_id):
                     await self.publisher.close_idle()
                     self.sent_since_idle = False
-                    # Fold the burst's journal into the database file so the
-                    # (maybe cloud-synced) state folder settles until next time.
-                    self.store.checkpoint()
                 await wait_signal(self.wake, 30)
             elif job["next_attempt"] > time.time():
                 await wait_signal(self.wake, min(30, job["next_attempt"] - time.time()))
