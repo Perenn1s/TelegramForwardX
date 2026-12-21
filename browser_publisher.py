@@ -12,8 +12,8 @@ import time
 from urllib.parse import urlsplit
 
 from playwright.async_api import async_playwright, Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, expect
-from manual_browser import (ZERO_CACHE_ARGS, port_in_use, profile_directory, prune_everything, reclaim_profile_space,
-                            saved_endpoint, open_browser)
+from manual_browser import (BACKGROUND_WINDOW, ZERO_CACHE_ARGS, port_in_use, profile_directory, prune_everything,
+                            reclaim_profile_space, saved_endpoint, open_browser)
 from local_storage import diagnostics_dir, migrate_legacy_storage, profile_in_use, prune_diagnostics
 
 log = logging.getLogger(__name__)
@@ -30,13 +30,12 @@ SAVE_POST_TITLE = re.compile(r'Save (?:post|Tweet)\?|保存(?:帖子|推文)[？
 UPLOAD_PROGRESS = ('[role="progressbar"]:visible:not([data-testid="countdown-circle"] *)'
                    ':not([aria-valuenow="0"]:has([data-testid="progressBar-bar"][style*="width: 0%"]))')
 STATUS_PATH = re.compile(r"^/([A-Za-z0-9_]{1,15})/status/(\d+)(?:/.*)?$")
-# Text ending in a hashtag/mention opens X's suggestions after a network fetch.
-TRAILING_TAG = re.compile(r'[#@＃][^\s#@＃]+$')
-TYPEAHEAD = re.compile(r'^typeahead')
-TYPEAHEAD_WAIT_MS = 3000
-# Post is re-checked in short slices so suggestions that open late (a slow
-# hashtag search) are closed instead of blocking one long check.
+# Post is re-checked in short slices, closing suggestions between them, so
+# suggestions that reopen during an upload do not block one long check.
 POST_CHECK_SLICE_MS = 2000
+# X shows the "sent" toast while the composer it is closing can still hold
+# the published text; the next post waits up to this long for it to clear.
+POST_SETTLE_SECONDS = 5
 # Lines of Playwright's call log that say what kept an element from being used.
 BLOCKER = re.compile(r"intercepts pointer events|not visible|not enabled|not stable|outside of the viewport"
                      r"|detached|waiting for")
@@ -50,6 +49,17 @@ MIN_LAYOUT = (1280, 800)
 # X keeps the composer open with this banner and publishes nothing.
 POST_LIMIT = re.compile(r"hit the daily (?:post|tweet) limit|daily (?:post|tweet) limit|每日(?:发帖|推文)(?:数量)?上限|发帖(?:数量)?已达.{0,6}上限",
                         re.IGNORECASE)
+# Text over X's limit leaves Post disabled and shows how far over it is as a
+# negative count beside Post, e.g. "-1,009". Returns that count, or null.
+OVER_LIMIT_COUNT = r"""root => {
+  for (const element of root.querySelectorAll('*')) {
+    // Not the text being typed, nor the post being replied to.
+    if (element.children.length || element.closest('[contenteditable="true"], [data-testid="tweetText"]')) continue;
+    const text = element.textContent.trim();
+    if (/^[-\u2212]\d[\d,.\s]*$/.test(text)) return text;
+  }
+  return null;
+}"""
 
 
 class BrowserAttention(RuntimeError):
@@ -58,6 +68,10 @@ class BrowserAttention(RuntimeError):
 
 class PostLimitReached(BrowserAttention):
     """X refused the post at its daily limit; nothing was published."""
+
+
+class PostTooLong(BrowserAttention):
+    """X says the text is over its length limit; nothing was published."""
 
 
 class ComposerNotReady(BrowserAttention):
@@ -86,6 +100,9 @@ class BrowserSettings:
     headless: bool = False
     mode: str = "manual"
     debug_port: int = 9223
+    # Manual mode: "background" keeps the window off screen and inactive
+    # except when a person must sign in; "normal" always shows it.
+    window: str = "background"
 
     @classmethod
     def from_config(cls, config):
@@ -114,8 +131,11 @@ class BrowserSettings:
             raise ValueError("Browser.debug_port must be between 1024 and 65535")
         if mode == "manual" and headless == "true":
             raise ValueError("Manual browser mode requires headless=false")
+        window = section.get("window", "background").strip().lower()
+        if window not in ("background", "normal"):
+            raise ValueError("Browser.window must be background or normal")
         return cls(channel, username, **times, headless=headless == "true", mode=mode,
-                   debug_port=port)
+                   debug_port=port, window=window)
 
 
 def status_id(href, username):
@@ -156,12 +176,23 @@ class BrowserPublisher:
         self.username = ""
         self.prepared = False
         self.seen_statuses = set()
+        self.prepared_text = ""
+        # (tab, text) of the post last confirmed, until the next prepare.
+        self.just_posted = None
         self.attached_browser = None
         self.keep_page = False
         self.restart_requested = False
+        self.focus_session = None
+        # This connection's window was created off screen by new_background_page.
+        self.background_window = False
+        # A person is expected to sign in in this window; never close it on them.
+        self.awaiting_login = False
+        # X was repeatedly not ready in a background window: show the next ones.
+        self.show_window = False
 
     async def start(self, *, allow_login=False):
         self.state_dir.mkdir(exist_ok=True)
+        self.awaiting_login = allow_login
         if self.settings.mode == "manual":
             return await self.start_manual(allow_login=allow_login)
         # The managed profile is launched below, so it is closed right now;
@@ -202,34 +233,109 @@ class BrowserPublisher:
                                    "then run MemeBot.exe --login-x. Complete login/checkpoints in that window.") from error
 
     async def start_manual(self, *, allow_login=False):
+        # The window stays out of sight unless a person has to sign in: on a
+        # computer with no pinned account yet, or when the saved login fails.
+        pinned = bool(self.settings.expected_username) or self.account_file.exists()
+        background = (self.settings.window == "background" and not self.show_window
+                      and (pinned or not allow_login))
+        self.awaiting_login = allow_login and not background
         try:
-            await asyncio.to_thread(open_browser, self.state_dir.parent, self.settings)
-            endpoint = saved_endpoint(self.settings)
-            self.playwright = await async_playwright().start()
-            self.attached_browser = await self.playwright.chromium.connect_over_cdp(
-                endpoint, timeout=self.settings.timeout_seconds * 1000, no_defaults=True)
-            self.context = self.attached_browser.contexts[0]
-            # The endpoint belongs to our dedicated profile. Reuse its startup
-            # X/login tab instead of opening a second tab on every connection.
-            self.page = await self.select_page()
-            await self.ensure_desktop_layout()
-            self.keep_page = True
-            self.page.set_default_timeout(self.settings.timeout_seconds * 1000)
-            if not self.is_x_page(self.page):
-                await self.page.goto("https://x.com/home", wait_until="domcontentloaded")
-            await self.verify_login(allow_login=allow_login)
+            await self.attach_manual(background)
+            if background and allow_login:
+                try:
+                    await self.verify_login()
+                except (BrowserAttention, PlaywrightError):
+                    if self.is_disconnected():
+                        raise
+                    log.info("The saved X login could not be verified in the background; "
+                             "opening a visible window to sign in.")
+                    if not await self.close_browser(wait_for_exit=True):
+                        raise
+                    self.awaiting_login = True
+                    await self.attach_manual(False)
+                    await self.verify_login(allow_login=True)
+            else:
+                await self.verify_login(allow_login=allow_login)
             log.info("X browser ready: @%s (attached %s). Browser uses its existing network settings.",
                      self.username, self.settings.channel)
-            log.info("The dedicated browser closes after the saved queue is sent. "
-                     "If closed before posting, it will reopen on the next attempt.")
+            log.info("The dedicated browser is open only to verify the login and while sending. "
+                     "It closes when idle and reopens for the next delivery.")
         except (ValueError, KeyError) as error:
             raise BrowserAttention(f"{error} Open the dedicated browser using MemeBot.exe --open-browser, "
                                    "log in manually, then run --login-x.") from error
         except PlaywrightError as error:
             if self.is_disconnected():
                 raise BrowserUnavailable('Browser disconnected while connecting; the saved task can be retried.') from error
-            raise BrowserAttention("Cannot connect to the dedicated browser or verify X login. "
-                                   "Complete login in that window, then restart MemeBot or run --login-x.") from error
+            raise BrowserAttention("Cannot connect to the dedicated browser or verify X login. " + (
+                "Complete login in that window, then restart MemeBot or run --login-x." if self.awaiting_login
+                else "Run MemeBot.exe --login-x and complete login in the window it opens.")) from error
+
+    async def attach_manual(self, background):
+        await asyncio.to_thread(open_browser, self.state_dir.parent, self.settings, background=background)
+        endpoint = saved_endpoint(self.settings)
+        self.playwright = await async_playwright().start()
+        self.attached_browser = await self.playwright.chromium.connect_over_cdp(
+            endpoint, timeout=self.settings.timeout_seconds * 1000, no_defaults=True)
+        self.context = self.attached_browser.contexts[0]
+        # A browser started in the background has no window yet. One that was
+        # already open (e.g. --open-browser) keeps the window it has.
+        self.background_window = background and not self.context.pages
+        # The endpoint belongs to our dedicated profile. Reuse its startup
+        # X/login tab instead of opening a second tab on every connection.
+        self.page = await (self.new_background_page() if self.background_window else self.select_page())
+        await self.keep_rendering()
+        await self.ensure_desktop_layout()
+        self.keep_page = True
+        self.page.set_default_timeout(self.settings.timeout_seconds * 1000)
+        if not self.is_x_page(self.page):
+            await self.page.goto("https://x.com/home", wait_until="domcontentloaded")
+
+    async def new_background_page(self):
+        """A tab in a new window that is off screen and never activated.
+
+        The browser creates the window inactive itself, so the window the
+        user is typing in keeps the keyboard (0 of 5 measured launches took
+        the foreground). Falls back to an ordinary visible tab.
+        """
+        session = None
+        try:
+            session = await self.attached_browser.new_browser_cdp_session()
+            async with self.context.expect_page(timeout=self.settings.timeout_seconds * 1000) as opened:
+                await session.send("Target.createTarget", {
+                    "url": "about:blank", "newWindow": True, "background": True, **BACKGROUND_WINDOW})
+            return await opened.value
+        except PlaywrightError as error:
+            if not self.attached_browser.is_connected():
+                raise
+            log.warning("Could not open the browser window in the background (%s); using a visible window.",
+                        type(error).__name__)
+            self.background_window = False
+            return await self.context.new_page()
+        finally:
+            if session is not None:
+                with suppress(Exception):
+                    await session.detach()
+
+    async def keep_rendering(self):
+        """Have X draw and take input wherever its window is.
+
+        A window that is covered by other windows, minimised or off screen
+        stops drawing frames. Playwright then never sees Post as "stable"
+        and every click times out (reproduced with a covered Edge window);
+        a restarted browser probably only helped because its new window
+        came to the front. Focus emulation keeps the page drawn and focused, so
+        it also never asks Windows to bring its window forward. Managed
+        mode gets this from Playwright's defaults, which manual mode skips.
+        """
+        if self.settings.mode != "manual" or self.page is None:
+            return
+        try:
+            # The emulation lasts as long as this session stays attached.
+            self.focus_session = await self.page.context.new_cdp_session(self.page)
+            await self.focus_session.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        except PlaywrightError as error:
+            log.warning("Could not keep X rendering while its window is hidden (%s); "
+                        "posting may wait until the window is visible.", type(error).__name__)
 
     @staticmethod
     def is_x_page(page):
@@ -261,6 +367,7 @@ class BrowserPublisher:
                                        else self.settings.timeout_seconds) * 1000)
         await self.check_account(bind=allow_login)
         self.keep_page = False
+        self.awaiting_login = False
 
     async def ensure_desktop_layout(self):
         """Keep X's full desktop layout even if the dedicated window shrinks.
@@ -288,8 +395,13 @@ class BrowserPublisher:
 
         Live, X once stayed unready in one window for hours and posted within
         seconds after that window was reopened. Nothing typed is kept by then.
+        A background window is also replaced by a visible one until a post
+        succeeds, which is how every window was opened before.
         """
         self.restart_requested = True
+        if self.settings.mode == "manual" and self.settings.window == "background" and not self.show_window:
+            self.show_window = True
+            log.info("X was not ready several times in a row; the browser window is shown until a post succeeds.")
 
     async def ensure_ready(self):
         if self.restart_requested and not self.is_disconnected() and not (self.keep_page or self.prepared):
@@ -336,8 +448,10 @@ class BrowserPublisher:
             raise BrowserAttention('One X post supports at most 4 media items; the album needs manual review')
         await self.ensure_ready()
         await self.ensure_desktop_layout()
+        await self.settle_after_post()
         self.keep_page = True
         stage = 'opening composer'
+        composer = None
         save_dialog = self.page.locator(SAVE_POST_DIALOG).filter(has_text=SAVE_POST_TITLE)
 
         async def keep_current_post(dialog):
@@ -356,8 +470,8 @@ class BrowserPublisher:
                 stage = 'entering text'
                 await editor.fill(text)
                 await self.verify_composer_text(editor, text, stage)
-                await self.dismiss_typeahead(
-                    editor, wait_ms=TYPEAHEAD_WAIT_MS if TRAILING_TAG.search(text.rstrip()) else 0)
+                await self.dismiss_typeahead(editor)
+                await self.check_length(composer, stage)
             if media_paths:
                 stage = 'uploading media'
                 await composer.locator('input[type="file"][data-testid="fileInput"]').set_input_files([str(path) for path in media_paths])
@@ -381,6 +495,7 @@ class BrowserPublisher:
                     len(media_paths), timeout=self.settings.upload_timeout_seconds * 1000)
             await self.check_account()
             self.seen_statuses = await self.visible_statuses()
+            self.prepared_text = text
             self.prepared = True
         except ComposerNotReady as error:
             # From open_composer: nothing was typed, so the tab need not be kept
@@ -396,6 +511,9 @@ class BrowserPublisher:
                 # discard our own unsent draft and let the queue retry later.
                 with suppress(PlaywrightError):
                     await self.page.remove_locator_handler(save_dialog)
+                if composer is not None and text:
+                    # Post stays disabled for over-long text: no retry helps.
+                    await self.check_length(composer, stage)
                 reason = timeout_reason(error)
                 screenshot = await self.save_diagnostics(stage)
                 await self.drop_unsent_page()
@@ -409,14 +527,29 @@ class BrowserPublisher:
             with suppress(PlaywrightError):
                 await self.page.remove_locator_handler(save_dialog)
 
+    async def check_length(self, composer, stage):
+        """Stop at once if X counts the typed text as too long.
+
+        The forwarder splits text to fit first, so this is a safety net:
+        waiting for Post would only time out and retry forever.
+        """
+        try:
+            over = await composer.first.evaluate(OVER_LIMIT_COUNT)
+        except PlaywrightError:
+            return
+        if over:
+            screenshot = await self.save_diagnostics("text too long")
+            await self.drop_unsent_page()
+            raise PostTooLong(f"X counts the text as too long ({over.replace(chr(0x2212), '-')} characters left; "
+                              f"{stage}). The unsent draft was discarded; no publish click was made.{screenshot}")
+
     async def wait_post_unobstructed(self, editor, button):
         """Trial-click Post in short slices, closing suggestions between them.
 
-        Live: a post whose text was only "#传菜" waited 45 s behind X's
-        hashtag list on every retry for 40 minutes. The list opened after
-        the earlier checks (its search was slow) and covered Post for the
-        whole single trial click. Anything else covering Post still times
-        out here and is reported; nothing is ever clicked for real.
+        Suggestions can reopen after the typing check, e.g. if X puts the
+        caret back at the end of the text during an upload. Anything else
+        covering Post still times out here and is reported; nothing is
+        ever clicked for real.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.settings.timeout_seconds
@@ -448,35 +581,53 @@ class BrowserPublisher:
             await asyncio.to_thread(prune_diagnostics)
         return f" Screenshot: {path}"
 
-    async def dismiss_typeahead(self, editor, *, wait_ms=0):
-        """Close hashtag/mention suggestions without accepting one.
+    async def dismiss_typeahead(self, editor):
+        """Close hashtag/mention suggestions by moving the caret to the start.
 
-        Use Tab: Escape can bubble into the composer and trigger X's "Save
-        post?" confirmation. Final text is verified later. Live X keeps
-        aria-controls after closing the list, so check the list itself; and
-        a Tab from the focused editor may only move focus, so retry.
+        X suggests for the tag just before the caret, behind a transparent
+        full-page backdrop that covers Post. The backdrop opens on typing
+        and stays even when there is nothing to suggest. Live, "#传菜" left
+        only the backdrop, with no list, and Post stayed covered on every
+        retry. With the caret at the start of the text no tag precedes it,
+        so X closes the suggestions and does not reopen them when a slow
+        search answers; the text is unchanged.
+
+        Not Tab: live, it accepted the highlighted suggestion ("#meme"
+        became "#meme "), and with no list it only moved focus away. Not
+        Escape: it can bubble up and open X's "Save post?" sheet.
         """
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + wait_ms / 1000
-        for attempt in range(3):
-            listbox = await self.visible_typeahead(editor)
-            while listbox is None and attempt == 0 and loop.time() < deadline:
-                await asyncio.sleep(0.1)
-                listbox = await self.visible_typeahead(editor)
-            if listbox is None:
-                return
-            await editor.press('Tab')
-            with suppress(AssertionError):
-                await expect(listbox).to_be_hidden(timeout=1000)
-                return
-        log.warning('Hashtag/mention suggestions stayed open after 3 Tab presses.')
+        await editor.press('Control+Home')
 
-    async def visible_typeahead(self, editor):
-        controls = await editor.get_attribute('aria-controls') or ''
-        if not TYPEAHEAD.match(controls):
-            return None
-        listbox = self.page.locator(f'[id="{controls}"]')
-        return listbox if await listbox.is_visible() else None
+    async def settle_after_post(self):
+        """Let the composer of the post just confirmed close before the next.
+
+        X shows the "sent" toast while that composer can still hold the
+        published text. Live, part 3 of a thread started 0.2 s after part 2
+        was confirmed, and the draft check took part 2's text for an unsent
+        draft. Wait for it to clear. If only our published text stays, the
+        tab is replaced: what it holds is a copy of a post already on X.
+        Anything else is left for the draft check to report.
+        """
+        posted, self.just_posted = self.just_posted, None
+        if posted is None or self.page is None or posted[0] is not self.page or self.page.is_closed():
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + min(POST_SETTLE_SECONDS, self.settings.timeout_seconds)
+        try:
+            while True:
+                left = [value for value in await self.page.locator(EDITOR).evaluate_all(
+                    'editors => editors.map(e => e.innerText)') if value.strip()]
+                if not left and not await self.page.locator('[data-testid="attachments"]').count():
+                    return
+                if loop.time() >= deadline:
+                    break
+                await asyncio.sleep(0.2)
+        except PlaywrightError:
+            return
+        if all(composer_text_matches(value, posted[1]) for value in left):
+            log.info('X still shows the composer of the post just sent; replacing the tab before the next post. '
+                     'It held only that published post.')
+            await self.drop_unsent_page()
 
     async def assert_no_draft(self, root):
         # Read a single DOM snapshot, rather than retaining positional locators
@@ -564,6 +715,8 @@ class BrowserPublisher:
                 tweet_id = status_id(href, self.username)
                 if tweet_id and tweet_id not in self.seen_statuses:
                     self.keep_page = False
+                    self.show_window = False
+                    self.just_posted = (self.page, self.prepared_text)
                     return tweet_id
             # A refused post leaves our own content in the open composer
             # under X's limit banner; a published one closes the composer.
@@ -588,22 +741,48 @@ class BrowserPublisher:
         """
         old = self.page
         try:
-            self.page = await old.context.new_page()
+            # An ordinary new tab would bring a background window forward.
+            self.page = await (self.new_background_page() if self.background_window else old.context.new_page())
+            await self.keep_rendering()
             await self.ensure_desktop_layout()
             await self.page.goto('https://x.com/home', wait_until='commit',
                                  timeout=self.settings.timeout_seconds * 1000)
         except PlaywrightError as error:
-            log.warning('Could not open a fresh X tab after the post limit (%s).', type(error).__name__)
+            log.warning('Could not open a fresh X tab (%s).', type(error).__name__)
         with suppress(PlaywrightError):
             await old.close()
         self.keep_page = False
 
     async def close_idle(self):
-        """Called only after durable success and after all saved pending work drains."""
+        """Nothing is due soon: free the browser until the next delivery.
+
+        Never while a composer is prepared or kept; outcomes are already
+        recorded on disk by the time the queue is idle.
+        """
         if self.keep_page or self.prepared or self.context is None:
             return
         if await self.close_browser():
-            log.info("Saved queue sent; dedicated browser closed. It will reopen for the next delivery.")
+            log.info("Nothing to send right now; dedicated browser closed. It will reopen for the next delivery.")
+
+    async def shutdown(self):
+        """The program is stopping: do not leave the dedicated browser behind.
+
+        Only a window in which a person is signing in stays open. A composer
+        that was not confirmed is photographed for review and closed with
+        its tab, which neither saves a draft nor publishes anything.
+        """
+        if self.settings.mode != "manual" or self.attached_browser is None or self.awaiting_login:
+            await self.close()
+            return
+        if (self.keep_page or self.prepared) and not self.is_disconnected():
+            log.warning("Closing the dedicated browser with a composer that was not confirmed.%s",
+                        await self.save_diagnostics("stopped before confirming")
+                        or " No screenshot could be taken.")
+            with suppress(Exception):
+                await self.page.close()
+        self.keep_page = self.prepared = False
+        if not await self.close_browser():
+            await self.close()
 
     async def close_browser(self, *, wait_for_exit=False):
         """Close the dedicated browser instance; False if it stayed open."""
@@ -655,8 +834,8 @@ class BrowserPublisher:
         if self.playwright:
             with suppress(Exception):
                 await self.playwright.stop()
-        self.playwright = self.context = self.page = self.attached_browser = None
-        self.keep_page = self.prepared = False
+        self.playwright = self.context = self.page = self.attached_browser = self.focus_session = None
+        self.keep_page = self.prepared = self.awaiting_login = self.background_window = False
 
 
 async def login_x(base_dir, config, proxy=None):
@@ -670,4 +849,4 @@ async def login_x(base_dir, config, proxy=None):
         try:
             await publisher.start(allow_login=True)
         finally:
-            await publisher.close()
+            await publisher.shutdown()

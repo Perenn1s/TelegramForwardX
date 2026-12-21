@@ -65,6 +65,14 @@ class DeliveryStore:
             );
             CREATE INDEX IF NOT EXISTS delivery_pending
                 ON deliveries(channel_id, state, message_id);
+            -- Text too long for one X post, as a thread: the parts are fixed
+            -- when the first is about to be posted, keyed by the first
+            -- message of the batch, and each records its own X post.
+            CREATE TABLE IF NOT EXISTS thread_parts (
+                channel_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                part INTEGER NOT NULL, text TEXT NOT NULL, tweet_id TEXT,
+                PRIMARY KEY (channel_id, message_id, part)
+            );
         """)
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(deliveries)')}
         with self.db:
@@ -181,6 +189,54 @@ class DeliveryStore:
                 WHERE channel_id=? AND message_id IN ({placeholders})""",
                 (state, str(error)[:2000] if error else None, next_attempt, tweet_id, int(attempt),
                  time.time(), job["channel_id"], *ids))
+
+    @staticmethod
+    def member_ids(job):
+        return list(job['member_ids']) if 'member_ids' in job.keys() else None
+
+    def thread(self, job):
+        """The saved parts of this batch's thread, in order; [] for one post."""
+        ids = self.member_ids(job) or [row['message_id'] for row in self.batch(job)]
+        return self.db.execute("""SELECT part, text, tweet_id FROM thread_parts
+            WHERE channel_id=? AND message_id=? ORDER BY part""", (job['channel_id'], min(ids))).fetchall()
+
+    def plan_thread(self, job, parts):
+        """Fix the parts before the first is posted; an existing plan is kept."""
+        ids = self.member_ids(job) or [row['message_id'] for row in self.batch(job)]
+        with self.db:
+            self.db.executemany("INSERT OR IGNORE INTO thread_parts VALUES (?, ?, ?, ?, NULL)",
+                                [(job['channel_id'], min(ids), index, text) for index, text in enumerate(parts)])
+        return self.thread(job)
+
+    def record_part(self, job, part, tweet_id):
+        """Save one posted part. The delivery is sent once its last part is;
+        until then it waits, due at once, for the next part. Returns
+        (parts posted, parts in all)."""
+        ids = self.member_ids(job) or [row['message_id'] for row in self.batch(job)]
+        placeholders = ','.join('?' for _ in ids)
+        with self.db:
+            self.db.execute("""UPDATE thread_parts SET tweet_id=?
+                WHERE channel_id=? AND message_id=? AND part=?""", (tweet_id, job['channel_id'], min(ids), part))
+            parts = self.thread(job)
+            posted = sum(1 for row in parts if row['tweet_id'])
+            done = posted == len(parts)
+            # The first part is the thread's post: album replies answer it.
+            self.db.execute(f"""UPDATE deliveries SET state=?, last_error=NULL, next_attempt=0,
+                tweet_id=?, attempts=0, updated_at=?
+                WHERE channel_id=? AND message_id IN ({placeholders})""",
+                ('sent' if done else 'pending', parts[0]['tweet_id'] if done else None, time.time(),
+                 job['channel_id'], *ids))
+        return posted, len(parts)
+
+    def mark_sent(self, job, tweet_id):
+        """Record a post confirmed by hand. In an unfinished thread it is the
+        first part not yet saved, and the delivery goes on with the next."""
+        job = self.batch_job(job)
+        waiting = [row for row in self.thread(job) if not row['tweet_id']]
+        if waiting:
+            return self.record_part(job, waiting[0]['part'], tweet_id)
+        self.update(job, 'sent', tweet_id=tweet_id)
+        return None
 
     def attention(self):
         return self.db.execute("""SELECT channel_id, message_id, state, attempts, tweet_id, last_error

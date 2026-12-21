@@ -160,24 +160,51 @@ def port_in_use(port):
 ZERO_CACHE_ARGS = ("--disk-cache-size=1", "--media-cache-size=1")
 
 
-def launch_command(executable, profile, settings):
-    """A normal visible browser that stops hoarding data it never needs here.
+# Where BrowserPublisher puts the window of a browser started in the background:
+# beyond every monitor, so it never covers the screen, yet not minimised.
+# Measured with Edge: a minimised window drew about one frame a second (each
+# click took 1-2 s) and could not be photographed, while a window off screen
+# worked at full speed. Large enough for X's desktop layout.
+BACKGROUND_WINDOW = {"left": -32000, "top": -32000, "width": 1440, "height": 1000}
+# Edge remembers the last position; bring a window that must be seen back.
+VISIBLE_WINDOW_ARGS = ("--window-position=80,60", "--window-size=1320,960")
+
+
+def launch_command(executable, profile, settings, *, background=False, window_args=()):
+    """An ordinary browser that stops hoarding data it never needs here.
 
     This profile only ever visits x.com, so component downloads, metrics,
     crash dumps and page caches are pure growth. Signing in is ordinary
     foreground traffic and is unaffected by these switches, which also match
     managed mode's defaults.
+
+    background=True starts it with no window at all. Measured: any window
+    Edge opens at startup, even off screen, minimised or asked not to
+    activate, sometimes became the foreground window and took the keyboard.
+    The publisher then asks the browser itself for an inactive window.
     """
     return [str(executable), f"--user-data-dir={profile.resolve()}",
             "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={settings.debug_port}",
             "--disable-background-networking", "--disable-component-update",
             "--disable-breakpad", "--disable-crash-reporter", "--disable-sync",
-            "--no-first-run", "--no-default-browser-check",
-            *ZERO_CACHE_ARGS, "--new-window", "https://x.com/home"]
+            "--no-first-run", "--no-default-browser-check", "--hide-crash-restore-bubble",
+            *ZERO_CACHE_ARGS, *window_args,
+            *(("--no-startup-window",) if background else ("--new-window", "https://x.com/home"))]
 
 
-def open_browser(base_dir, settings):
-    """No Playwright connection or login automation occurs in this command."""
+def last_launch_was_background(channel):
+    try:
+        return bool(json.loads(endpoint_file(channel).read_text(encoding="utf-8")).get("background"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def open_browser(base_dir, settings, *, background=False):
+    """No Playwright connection or login automation occurs in this command.
+
+    background=True is for unattended posting: no window appears. A person
+    who has to sign in gets the ordinary visible window.
+    """
     if settings.mode != "manual":
         raise ValueError("Set Browser.mode=manual before using --open-browser.")
     marker = endpoint_file(settings.channel)
@@ -197,17 +224,22 @@ def open_browser(base_dir, settings):
     profile.mkdir(parents=True, exist_ok=True)
     executable = browser_executable(settings.channel)
     reclaim_profile_space(profile)
-    subprocess.Popen(launch_command(executable, profile, settings),
+    window_args = VISIBLE_WINDOW_ARGS if not background and last_launch_was_background(settings.channel) else ()
+    subprocess.Popen(launch_command(executable, profile, settings, background=background, window_args=window_args),
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         try:
             endpoint = current_endpoint(port)
             temporary = marker.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"endpoint": endpoint}), encoding="utf-8")
+            temporary.write_text(json.dumps({"endpoint": endpoint, "background": background}), encoding="utf-8")
             temporary.replace(marker)
-            logging.info("Ordinary %s opened with the MemeBot profile. Log in manually if needed; keep the window open until login is verified.",
-                         settings.channel)
+            if background:
+                logging.info("Dedicated %s started in the background with the MemeBot profile; "
+                             "its window stays off screen and does not take focus.", settings.channel)
+            else:
+                logging.info("Ordinary %s opened with the MemeBot profile. Log in manually if needed; keep the window open until login is verified.",
+                             settings.channel)
             return
         except (ValueError, KeyError, requests.RequestException):
             time.sleep(0.25)

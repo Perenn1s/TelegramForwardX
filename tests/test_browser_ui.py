@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from playwright.async_api import async_playwright
 
 from browser_publisher import (BrowserPublisher, BrowserSettings, BrowserAttention, ComposerNotReady, PostLimitReached,
-                               composer_text_matches, timeout_reason)
+                               PostTooLong, composer_text_matches, timeout_reason)
 from local_storage import DIAGNOSTICS_KEEP, diagnostics_dir, prune_diagnostics
 from manual_browser import browser_executable, current_endpoint, open_browser, saved_endpoint
 
@@ -51,6 +51,58 @@ document.querySelector('button').onclick=()=>{
   toast.innerHTML='<a href="/example_user/status/123">View</a>';
 };
 </script></body></html>"""
+
+# As on live X: suggestions follow the tag just before the caret, behind a
+# transparent full-page backdrop that opens even with nothing to list
+# ("#传菜"). Tab accepts a listed suggestion, or else only moves focus.
+# Set window.suggestion to list one; window.backdrops counts openings.
+SUGGESTIONS = """<script>
+const editor=document.querySelector('[contenteditable]');
+window.backdrops=0;
+window.caretToEnd=()=>{
+  editor.focus(); const selection=getSelection(); selection.selectAllChildren(editor); selection.collapseToEnd();
+  update();
+};
+const update=()=>{
+  const selection=getSelection();
+  if(document.activeElement!==editor || !selection.rangeCount) return;
+  const before=document.createRange(); before.selectNodeContents(editor);
+  before.setEnd(selection.anchorNode, selection.anchorOffset);
+  const open=selection.isCollapsed && /[#@＃][^\\s#@＃]+$/.test(before.toString());
+  const layer=document.querySelector('#suggestions');
+  if(open && !layer){
+    const added=document.createElement('div'); added.id='suggestions';
+    added.innerHTML='<div style="position:fixed;inset:0;z-index:9999"></div>' +
+      (window.suggestion ? '<div role="listbox" style="position:fixed;z-index:10000">' + window.suggestion + '</div>' : '');
+    document.body.append(added); window.backdrops++;
+  } else if(!open && layer) layer.remove();
+};
+// Like X's editor, also follow the caret on keys: selectionchange arrives late.
+document.addEventListener('selectionchange', update);
+editor.addEventListener('input', update);
+editor.addEventListener('keyup', update);
+editor.addEventListener('keydown', e=>{
+  if(e.key!=='Tab' || !document.querySelector('#suggestions [role=listbox]')) return;
+  e.preventDefault();
+  editor.textContent=editor.textContent.replace(/[#@＃][^\\s#@＃]+$/, window.suggestion + ' ');
+  window.caretToEnd(); document.querySelector('#suggestions')?.remove();
+});
+</script></body>"""
+
+
+# As on live X without Premium: CJK counts 2 toward 280. Over the limit,
+# Post is disabled and the count beside it turns negative ("-1,009").
+# window.counterDelay postpones the count, as a slow page would.
+COUNTER = """<script>
+const counted=document.querySelector('[contenteditable]'), post=document.querySelector('[data-testid=tweetButton]');
+const left=document.createElement('span'); post.before(left);
+post.disabled = true;  // as on X, until something postable is typed
+counted.addEventListener('input', () => setTimeout(() => {
+  const remaining = 280 - [...counted.innerText].reduce((sum, c) => sum + (c.charCodeAt(0) > 4351 ? 2 : 1), 0);
+  left.textContent = remaining < 0 ? '-' + (-remaining).toLocaleString('en-US') : '';
+  post.disabled = remaining < 0;
+}, window.counterDelay || 0));
+</script></body>"""
 
 
 class ComposerTextTests(unittest.TestCase):
@@ -131,6 +183,10 @@ class PublisherHousekeepingTests(unittest.IsolatedAsyncioTestCase):
                  "  - retrying click action\n")
         self.assertEqual(timeout_reason(error),
                          '<div role="listbox" id="typeaheadDropdownWrapped-7"></div> intercepts pointer events')
+        live = ('<div class="css-g5y9jx r-1p0dtai r-1d2f490 r-1xcajam r-zchlnj r-ipm5af"></div> from '
+                '<div class="css-g5y9jx r-aqfbo4 r-zchlnj r-1d2f490 r-1xcajam r-1p0dtai r-12vffkv">…</div> '
+                'subtree intercepts pointer events')
+        self.assertEqual(timeout_reason(f"Timeout 2000ms exceeded.\n  -   {live}\n  - retrying"), live)
         self.assertEqual(timeout_reason("Timeout 45000ms exceeded."), "")
 
     def test_only_newest_own_screenshots_are_kept(self):
@@ -213,6 +269,40 @@ class BrowserUITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.page.url, 'https://x.com/example_user/status/900')
         self.assertEqual(await self.page.evaluate('window.parentClicked'), '900')
         self.assertEqual(await self.publisher.submit(), '123')
+
+    async def test_composer_closing_after_the_sent_toast_is_not_an_unsent_draft(self):
+        # Live, X showed "sent" while the closing reply box still held the
+        # text, and the next thread part started 0.2 s later.
+        self.html = FIXTURE.replace(
+            "toast.innerHTML=",
+            "setTimeout(()=>{document.querySelector('[contenteditable]').textContent=''}, 300);\n  toast.innerHTML=")
+        await self.publisher.prepare('part one')
+        self.assertEqual(await self.publisher.submit(), '123')
+        await self.publisher.prepare('part two')
+        self.assertIs(self.publisher.page, self.page)
+        self.assertEqual(await self.publisher.submit(), '123')
+        self.assertEqual(self.publish_clicks, 2)
+
+    async def test_sent_post_left_in_its_composer_is_replaced_not_reported(self):
+        await self.publisher.prepare('part one')
+        self.assertEqual(await self.publisher.submit(), '123')
+        with self.assertLogs('browser_publisher', 'INFO') as logs:
+            await self.publisher.prepare('part two')
+        self.assertIn('held only that published post', '\n'.join(logs.output))
+        self.assertTrue(self.page.is_closed())
+        self.assertIsNot(self.publisher.page, self.page)
+        self.assertEqual(await self.publisher.submit(), '123')
+        self.assertEqual(self.publish_clicks, 2)
+
+    async def test_other_text_after_a_sent_post_is_still_an_unsent_draft(self):
+        await self.publisher.prepare('part one')
+        self.assertEqual(await self.publisher.submit(), '123')
+        await self.page.locator('[contenteditable]').fill('someone else typed this')
+        with self.assertRaisesRegex(BrowserAttention, 'existing draft'):
+            await self.publisher.prepare('part two')
+        self.assertIs(self.publisher.page, self.page)
+        self.assertEqual(await self.page.locator('[contenteditable]').inner_text(), 'someone else typed this')
+        self.assertEqual(self.publish_clicks, 1)
 
     async def test_missing_reply_target_never_falls_back_to_standalone_post(self):
         self.publisher.username = 'example_user'
@@ -429,49 +519,74 @@ class BrowserUITests(unittest.IsolatedAsyncioTestCase):
             await self.publisher.prepare("hello")
         self.assertEqual(await self.clicks(), 0)
 
-    async def test_hashtag_autocomplete_is_dismissed_without_changing_caption(self):
-        self.html = FIXTURE.replace('</script>', '''
-          const editor=document.querySelector('[contenteditable]');
-          editor.oninput=()=>{
-            editor.setAttribute('aria-controls','typeaheadDropdownWrapped-1');
-            const cover=document.createElement('div'); cover.id='typeaheadDropdownWrapped-1';
-            cover.setAttribute('role','listbox');
-            cover.style='position:fixed;inset:0;z-index:9999';
-            document.body.append(cover);
-          };
-          document.addEventListener('keydown', e=>{if(e.key==='Escape') window.composerClosed=true;});
-          editor.onblur=()=>document.querySelector('#typeaheadDropdownWrapped-1')?.remove();
-        </script>''')
+    async def test_over_long_text_stops_at_once_and_discards_the_draft(self):
+        # Live: 1,009 over the limit, Post stayed disabled and every retry timed out.
+        self.html = FIXTURE.replace('</body>', COUNTER)
+        self.publisher.settings = BrowserSettings(expected_username="example_user", timeout_seconds=1,
+                                                  upload_timeout_seconds=30)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with self.assertRaisesRegex(PostTooLong, r"-1,009 characters left"):
+            await self.publisher.prepare("字" * 644 + "a")
+        self.assertLess(loop.time() - started, 10, "must not wait for Post to enable")
+        self.assertFalse(self.publisher.prepared)
+        # The tab with the unsent text is gone, so no draft blocks the next attempt.
+        self.assertTrue(self.page.is_closed())
+        self.assertIsNot(self.publisher.page, self.page)
+        self.assertEqual(await self.clicks(), 0)
+
+    async def test_late_over_limit_count_is_still_recognized(self):
+        self.html = FIXTURE.replace('</body>', '<script>window.counterDelay=300</script>' + COUNTER)
+        with self.assertRaises(PostTooLong):
+            await self.publisher.prepare("字" * 141)
+        self.assertEqual(await self.clicks(), 0)
+
+    async def test_negative_numbers_in_the_post_or_its_parent_are_not_an_over_limit_count(self):
+        self.html = FIXTURE.replace('<div contenteditable', '<div data-testid="tweetText"><span>-100</span></div>'
+                                    '<div contenteditable').replace('</body>', COUNTER)
+        await self.publisher.prepare("-5\n字" * 3)
+        self.assertTrue(self.publisher.prepared)
+        self.assertEqual(await self.publisher.submit(), "123")
+
+    async def test_hashtag_suggestion_is_closed_without_accepting_it(self):
+        # Live: Tab turned "#meme" into "#meme " by accepting X's suggestion.
+        self.html = FIXTURE.replace('</body>', SUGGESTIONS).replace('<script>', '''<script>
+          window.suggestion='#猫猫猫';
+          document.addEventListener('keydown', e=>{if(e.key==='Escape') window.composerClosed=true;});''', 1)
         await self.publisher.prepare('cat #猫猫')
+        self.assertEqual(await self.page.evaluate('window.backdrops'), 1)
+        self.assertEqual(await self.page.locator('#suggestions').count(), 0)
         self.assertEqual(await self.page.locator('[contenteditable]').inner_text(), 'cat #猫猫')
-        self.assertEqual(await self.page.locator('[role="listbox"]').count(), 0)
         self.assertFalse(await self.page.evaluate('!!window.composerClosed'))
         self.assertEqual(await self.clicks(), 0)
         self.assertEqual(await self.publisher.submit(), '123')
 
-    async def test_late_hashtag_autocomplete_is_dismissed_before_post_check(self):
-        # Observed on live X: the list opened only while the video uploaded,
-        # after the post-typing check; the first Tab merely moved focus; and
-        # aria-controls stayed set after the list closed.
-        self.html = FIXTURE.replace('</script>', '''
-          const editor=document.querySelector('[contenteditable]');
-          window.tabs=0;
-          document.querySelector('input[type="file"]').addEventListener('change', ()=>{
-            if(document.querySelector('#typeaheadDropdownWrapped-3')) return;
-            editor.setAttribute('aria-controls','typeaheadDropdownWrapped-3');
-            const cover=document.createElement('div'); cover.id='typeaheadDropdownWrapped-3';
-            cover.setAttribute('role','listbox');
-            cover.style='position:fixed;inset:0;z-index:9999';
-            document.body.append(cover);
-          });
-          document.addEventListener('keydown', e=>{
-            if(e.key==='Tab' && ++window.tabs >= 2) document.querySelector('#typeaheadDropdownWrapped-3')?.remove();
-          });
-        </script>''')
+    async def test_hashtag_backdrop_without_suggestions_is_closed(self):
+        # Live: "#传菜" opened only X's transparent backdrop, with no list,
+        # and every 45 s Post check timed out behind it.
+        self.html = FIXTURE.replace('</body>', SUGGESTIONS)
+        path = Path(self.directory.name) / 'clip.mp4'
+        path.write_bytes(b'local fixture')
+        await self.publisher.prepare('#传菜', path)
+        self.assertEqual(await self.page.evaluate('window.backdrops'), 1)
+        self.assertEqual(await self.page.locator('#suggestions').count(), 0)
+        self.assertEqual(await self.page.locator('[contenteditable]').inner_text(), '#传菜')
+        self.assertTrue(self.publisher.prepared)
+        self.assertEqual(await self.clicks(), 0)
+        self.assertEqual(await self.publisher.submit(), '123')
+        self.assertEqual(await self.clicks(), 1)
+
+    async def test_suggestions_reopened_by_upload_are_closed_before_post_check(self):
+        # If X puts the caret back after the tag while media uploads, the
+        # suggestions reopen after the typing check closed them.
+        self.html = FIXTURE.replace('</body>', SUGGESTIONS).replace('</script></body>', '''
+          document.querySelector('input[type="file"]').addEventListener('change', window.caretToEnd);
+        </script></body>''')
         path = Path(self.directory.name) / 'clip.mp4'
         path.write_bytes(b'local fixture')
         await self.publisher.prepare('喵：找我呢？\n#猫猫', path)
-        self.assertEqual(await self.page.locator('[role="listbox"]').count(), 0)
+        self.assertEqual(await self.page.evaluate('window.backdrops'), 2)
+        self.assertEqual(await self.page.locator('#suggestions').count(), 0)
         self.assertEqual(await self.page.locator('[contenteditable]').inner_text(), '喵：找我呢？\n#猫猫')
         self.assertTrue(self.publisher.prepared)
         self.assertEqual(await self.clicks(), 0)
@@ -512,30 +627,23 @@ class BrowserUITests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.publisher.prepared)
         self.assertEqual(await self.clicks(), 0)
 
-    async def test_hashtag_list_opening_during_post_check_is_dismissed(self):
-        # Live: "#传菜" waited behind X's hashtag list for 40 minutes. The list
-        # opened only after the typing check's 3 s wait (a slow search) and
-        # then covered Post for the whole single 45 s trial click.
+    async def test_suggestions_reopening_during_post_check_are_closed_again(self):
+        # The Post check closes suggestions before each short trial click, so
+        # a backdrop that reopens mid-check is closed in the next slice
+        # instead of blocking the whole check.
         self.publisher = BrowserPublisher(self.directory.name, BrowserSettings(
             expected_username="example_user", timeout_seconds=8, upload_timeout_seconds=1))
         self.publisher.page = self.page
-        self.html = FIXTURE.replace('</script>', '''
-          const editor=document.querySelector('[contenteditable]');
-          editor.addEventListener('input', ()=>setTimeout(()=>{
-            editor.setAttribute('aria-controls','typeaheadDropdownWrapped-7');
-            const cover=document.createElement('div'); cover.id='typeaheadDropdownWrapped-7';
-            cover.setAttribute('role','listbox');
-            cover.style='position:fixed;inset:0;z-index:9999';
-            document.body.append(cover);
-          }, 3600), {once: true});
-          document.addEventListener('keydown', e=>{
-            if(e.key==='Tab') document.querySelector('#typeaheadDropdownWrapped-7')?.remove();
-          });
-        </script>''')
+        self.html = FIXTURE.replace('</body>', SUGGESTIONS).replace('</script></body>', '''
+          window.homes=0;
+          editor.addEventListener('keyup', e=>{if(e.key==='Home' && ++window.homes===2) window.caretToEnd();});
+        </script></body>''')
         path = Path(self.directory.name) / 'photo.jpg'
         path.write_bytes(b'local fixture')
         await self.publisher.prepare('#传菜', path)
         self.assertTrue(self.publisher.prepared)
+        self.assertEqual(await self.page.evaluate('[window.backdrops, window.homes]'), [2, 3])
+        self.assertEqual(await self.page.locator('#suggestions').count(), 0)
         self.assertEqual(await self.page.locator('[contenteditable]').inner_text(), '#传菜')
         self.assertEqual(await self.clicks(), 0)
         self.assertEqual(await self.publisher.submit(), '123')
@@ -571,16 +679,7 @@ class BrowserUITests(unittest.IsolatedAsyncioTestCase):
     async def test_save_prompt_returns_to_composer_without_saving_or_discarding_post(self):
         self.html = FIXTURE.replace('</script>', '''
           const editor=document.querySelector('[contenteditable]');
-          editor.oninput=()=>{
-            editor.setAttribute('aria-controls','typeaheadDropdownWrapped-1');
-            if(document.querySelector('#typeaheadDropdownWrapped-1')) return;
-            const list=document.createElement('div'); list.id='typeaheadDropdownWrapped-1';
-            list.setAttribute('role','listbox'); list.textContent='#猫猫';
-            document.body.append(list);
-          };
-          document.addEventListener('keydown', e=>{
-            if(e.key !== 'Tab') return;
-            document.querySelector('#typeaheadDropdownWrapped-1')?.remove();
+          document.querySelector('input[type="file"]').addEventListener('change', ()=>{
             const prompt=document.createElement('div');
             prompt.tabIndex=-1;
             prompt.dataset.testid='confirmationSheetDialog';
@@ -684,6 +783,65 @@ class ManualAttachUITests(unittest.IsolatedAsyncioTestCase):
                 if other:
                     await other.close()
                 await other_runtime.stop()
+                for child in children:
+                    if child.poll() is None:
+                        child.terminate()
+                    await asyncio.to_thread(child.wait, 10)
+
+    async def test_background_window_posts_off_screen_and_closes_with_the_program(self):
+        # A real, headed Edge with no window on screen. Reproduced before the
+        # fix: a window that is covered or off screen draws no frames, so the
+        # Post check timed out until the browser was restarted in front.
+        with tempfile.TemporaryDirectory() as directory:
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                port = sock.getsockname()[1]
+            settings = BrowserSettings(expected_username='example_user', debug_port=port,
+                                       timeout_seconds=10, upload_timeout_seconds=10)
+            children = []
+            def launch_fixture(args, **kwargs):
+                self.assertEqual(args[-1], '--no-startup-window')
+                child = subprocess.Popen(args, **kwargs)
+                children.append(child)
+                return child
+            launcher = SimpleNamespace(Popen=launch_fixture, DEVNULL=subprocess.DEVNULL)
+            publisher = BrowserPublisher(directory, settings)
+            publisher.state_dir.mkdir()
+            layout = publisher.ensure_desktop_layout
+            async def intercept_then_layout():
+                # The tab exists and nothing has been loaded into it yet.
+                await publisher.context.route('**/*', lambda route: route.fulfill(
+                    status=200, content_type='text/html', body=FIXTURE))
+                await layout()
+            publisher.ensure_desktop_layout = intercept_then_layout
+            try:
+                with patch('manual_browser.subprocess', launcher):
+                    await publisher.attach_manual(True)
+                publisher.ensure_desktop_layout = layout
+                self.assertTrue(publisher.background_window)
+                self.assertEqual(len(publisher.context.pages), 1)
+                await publisher.verify_login()
+                left, visibility, focused = await publisher.page.evaluate(
+                    '[screenX, document.visibilityState, document.hasFocus()]')
+                self.assertLess(left, -10000)
+                self.assertEqual((visibility, focused), ('visible', True))
+                path = Path(directory) / 'clip.jpg'
+                path.write_bytes(b'local fixture')
+                await publisher.prepare('中文 🐈\n#猫猫', path)
+                self.assertEqual(await publisher.submit(), '123')
+                self.assertTrue(await publisher.save_diagnostics('background window'))
+                # A replacement tab must not bring the window on screen either.
+                await publisher.drop_unsent_page()
+                self.assertLess(await publisher.page.evaluate('screenX'), -10000)
+                await publisher.prepare('second', path)
+                self.assertTrue(publisher.prepared)
+                # Stopping with a composer still open: closed, never left behind.
+                with self.assertLogs('browser_publisher', 'WARNING'):
+                    await publisher.shutdown()
+                self.assertIsNone(publisher.playwright)
+                self.assertEqual(await asyncio.to_thread(children[-1].wait, 15), 0)
+            finally:
+                await publisher.close()
                 for child in children:
                     if child.poll() is None:
                         child.terminate()

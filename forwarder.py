@@ -20,7 +20,8 @@ from local_storage import (MEDIA_PREFIX, clean_stale_media, clean_stale_runtimes
                            runtime_lock, storage_report)
 from load_Api_x import BASE_DIR, create_telegram, read_config
 from browser_publisher import (BrowserPublisher, BrowserSettings, BrowserAttention, BrowserUnavailable,
-                               ComposerNotReady, PostLimitReached)
+                               ComposerNotReady, PostLimitReached, PostTooLong)
+from post_text import split_post
 from proxy_settings import resolve_proxy
 from runtime_logging import configure_logging
 
@@ -29,6 +30,8 @@ log = logging.getLogger(__name__)
 POST_LIMIT_RETRY_SECONDS = 3600
 # After this many not-ready attempts in a row, retry in a fresh browser.
 RESTART_BROWSER_EVERY = 3
+# The browser is closed whenever the next attempt is further away than this.
+BROWSER_IDLE_SECONDS = 30
 
 
 class NeedsAttention(RuntimeError):
@@ -53,7 +56,9 @@ class Forwarder:
         self.channel_id, self.store = channel_id, store
         self.wake = asyncio.Event()
         self.history_wake = asyncio.Event()
-        self.sent_since_idle = False
+        # Startup opened the browser to verify the login; it is closed again
+        # as soon as nothing is due.
+        self.browser_in_use = True
 
     async def on_message(self, event):
         # History ingestion alone owns the durable cursor. An out-of-order live
@@ -100,6 +105,8 @@ class Forwarder:
 
     def record_failure(self, job, error, *, publishing=False):
         key = f"{job['channel_id']}:{job['message_id']}"
+        if 'thread_part' in job.keys():
+            key += f" (thread part {job['thread_part']})"
         if isinstance(error, PostLimitReached):
             # Confirmed unpublished, even after the click. The queue is served
             # in message order, so this deadline pauses all later deliveries.
@@ -110,7 +117,8 @@ class Forwarder:
         if publishing:
             # Any failure after entering submit may have followed a successful
             # click, including a lost browser connection or an unrecognized UI.
-            self.store.update(job, "uncertain", error="Browser publish result unconfirmed; check X before retry")
+            part = f" (thread part {job['thread_part']}; earlier parts are saved)" if 'thread_part' in job.keys() else ""
+            self.store.update(job, "uncertain", error=f"Browser publish result unconfirmed{part}; check X before retry")
             raise NeedsAttention(f"Delivery {key}: browser publish result is uncertain. "
                                  "Check X before --retry; forwarding stopped to prevent duplicates.") from error
         if isinstance(error, BrowserUnavailable):
@@ -129,6 +137,12 @@ class Forwarder:
             if attempt % RESTART_BROWSER_EVERY == 0:
                 self.publisher.request_restart()
             return
+        if isinstance(error, PostTooLong):
+            # Text is split to fit before posting, so X disagreeing with the
+            # count is unexpected. Retrying cannot help; later posts go on.
+            self.store.update(job, "failed", error=error)
+            log.error("Delivery %s skipped: %s Later deliveries continue; see --status.", key, error)
+            return
         if isinstance(error, BrowserAttention):
             self.store.update(job, "failed", error=error)
             raise NeedsAttention(f"Delivery {key}: before publish click: {error}") from error
@@ -141,7 +155,7 @@ class Forwarder:
             self.store.update(job, "failed", error=error)
             log.error("Delivery %s needs manual correction/retry: %s", key, error)
 
-    async def publish(self, job):
+    async def publish(self, job, part=None):
         self.store.update(job, "sending")
         try:
             tweet_id = await self.publisher.submit()
@@ -155,10 +169,15 @@ class Forwarder:
             self.record_failure(job, error, publishing=True)
             return
         # A journal failure leaves 'sending' for conservative crash recovery.
-        self.store.update(job, "sent", tweet_id=tweet_id)
-        self.sent_since_idle = True
-        log.info("Delivery %s:%s sent as X post https://x.com/i/status/%s",
-                 job["channel_id"], job["message_id"], tweet_id)
+        if part is None:
+            self.store.update(job, "sent", tweet_id=tweet_id)
+            log.info("Delivery %s:%s sent as X post https://x.com/i/status/%s",
+                     job["channel_id"], job["message_id"], tweet_id)
+            return
+        posted, total = self.store.record_part(job, part, tweet_id)
+        log.info("Delivery %s:%s thread part %s/%s sent as X post https://x.com/i/status/%s%s",
+                 job["channel_id"], job["message_id"], posted, total, tweet_id,
+                 "" if posted == total else "; the next part follows")
 
     async def process(self, job):
         album = self.store.members(job)
@@ -173,11 +192,31 @@ class Forwarder:
                 raise NeedsAttention('Earlier album batches must be confirmed before sending replies')
             reply_to = album[0]['tweet_id']
         job = dict(job, member_ids=tuple(row['message_id'] for row in members))
+        text = '' if reply_to else '\n\n'.join(row['text'] for row in album if row['text'])
+        part = None
+        if not reply_to:
+            # Too long for one post: a thread, one part per pass, each its own
+            # single publish click. Media goes with the first part.
+            thread = self.store.thread(job)
+            if not thread and len(parts := split_post(text)) > 1:
+                thread = self.store.plan_thread(job, parts)
+                log.info("Delivery %s:%s is too long for one X post; it is posted as a thread of %s parts.",
+                         job["channel_id"], job["message_id"], len(parts))
+            if thread:
+                waiting = [row for row in thread if not row['tweet_id']]
+                if not waiting:
+                    self.store.record_part(job, thread[-1]['part'], thread[-1]['tweet_id'])
+                    return
+                part = waiting[0]['part']
+                text = waiting[0]['text']
+                reply_to = thread[part - 1]['tweet_id'] if part else None
+                job['thread_part'] = f"{part + 1}/{len(thread)}"
+        self.browser_in_use = True
         self.store.update(job, "processing", attempt=True)
         try:
             # Media stays on this computer, never in the (maybe cloud-synced) program folder.
             with tempfile.TemporaryDirectory(prefix=MEDIA_PREFIX, dir=media_temp_dir()) as directory:
-                media = [row for row in members if row['media_kind']]
+                media = [row for row in members if row['media_kind']] if not part else []
                 paths = []
                 for member in media:
                     message = await self.telegram.get_messages(self.entity, ids=member['message_id'])
@@ -190,7 +229,6 @@ class Forwarder:
                     if not path:
                         raise ValueError("Telegram media download returned no file")
                     paths.append(path)
-                text = '' if reply_to else '\n\n'.join(row['text'] for row in album if row['text'])
                 attachments = paths if len(paths) > 1 else paths[0] if paths else None
                 # Playwright operations must finish before shutdown closes the
                 # browser or removes an attached media file.
@@ -202,7 +240,7 @@ class Forwarder:
                     with suppress(Exception):
                         await preparing
                     raise
-                sending = asyncio.create_task(self.publish(job))
+                sending = asyncio.create_task(self.publish(job, part))
                 try:
                     await asyncio.shield(sending)
                 except asyncio.CancelledError:
@@ -233,14 +271,23 @@ class Forwarder:
             self.wake.clear()
             job = self.store.next_job(self.channel_id)
             if job is None:
-                if self.sent_since_idle and not self.store.has_pending(self.channel_id):
-                    await self.publisher.close_idle()
-                    self.sent_since_idle = False
+                # An album still collecting its media is sent within seconds.
+                if not self.store.has_pending(self.channel_id):
+                    await self.release_browser()
                 await wait_signal(self.wake, 30)
             elif job["next_attempt"] > time.time():
-                await wait_signal(self.wake, min(30, job["next_attempt"] - time.time()))
+                delay = job["next_attempt"] - time.time()
+                if delay > BROWSER_IDLE_SECONDS:
+                    await self.release_browser()
+                await wait_signal(self.wake, min(30, delay))
             else:
                 await self.process(job)
+
+    async def release_browser(self):
+        """Close the browser once per idle period; the next delivery reopens it."""
+        if self.browser_in_use:
+            self.browser_in_use = False
+            await self.publisher.close_idle()
 
 
 async def main(store, non_interactive=False):
@@ -291,7 +338,7 @@ async def main(store, non_interactive=False):
             try:
                 await telegram.disconnect()
             finally:
-                await publisher.close()
+                await publisher.shutdown()
 
 
 def current_settings():
@@ -356,8 +403,12 @@ def cli():
                         raise ValueError("--mark-sent requires an uncertain delivery")
                     if any(row['state'] != 'uncertain' for row in store.batch(job)):
                         raise ValueError('All batch members must be uncertain before --mark-sent')
-                    store.update(store.batch_job(job), "sent", tweet_id=args.tweet_id)
-                    log.info("Delivery recorded as sent: %s:%s", *args.mark_sent)
+                    progress = store.mark_sent(job, args.tweet_id)
+                    if progress and progress[0] < progress[1]:
+                        log.info("Thread part %s/%s of %s:%s recorded as sent; the next part is posted on the next run.",
+                                 *progress, *args.mark_sent)
+                    else:
+                        log.info("Delivery recorded as sent: %s:%s", *args.mark_sent)
                 else:
                     with runtime_lock():
                         # Under both locks no post is being prepared, so any

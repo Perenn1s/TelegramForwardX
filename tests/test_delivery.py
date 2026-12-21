@@ -19,7 +19,12 @@ import requests
 from delivery_store import DeliveryStore, instance_lock
 from forwarder import Forwarder, NeedsAttention, cli, main
 from run_background import supervise
-from browser_publisher import BrowserAttention, BrowserUnavailable, ComposerNotReady, PostLimitReached
+from browser_publisher import BrowserAttention, BrowserUnavailable, ComposerNotReady, PostLimitReached, PostTooLong
+from post_text import MAX_WEIGHT, weighted_length
+
+# Live: X kept Post disabled for a 1,289-weight Chinese message and the
+# forwarder retried it forever. 400 CJK characters weigh 800: three parts.
+LONG_TEXT = "字" * 400
 
 
 def message(id=1, text="hello", media=False):
@@ -183,7 +188,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.store.close)
         self.store.initialize(-1001, 0)
         self.publisher = Mock(prepare=AsyncMock(), submit=AsyncMock(return_value="999"),
-                              start=AsyncMock(), close=AsyncMock(), close_idle=AsyncMock())
+                              start=AsyncMock(), close=AsyncMock(), close_idle=AsyncMock(),
+                              shutdown=AsyncMock())
         self.telegram = Mock()
         self.service = Forwarder(self.publisher, self.telegram, "entity", -1001, self.store)
         self.directory = tempfile.TemporaryDirectory()
@@ -192,9 +198,13 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.base_patch.start()
         self.addCleanup(self.base_patch.stop)
 
-    def add_job(self, id=1, media=False):
-        self.store.ingest(-1001, message(id, media=media))
+    def add_job(self, id=1, media=False, text="hello"):
+        self.store.ingest(-1001, message(id, text=text, media=media))
         return self.store.get(-1001, id)
+
+    async def post_thread(self):
+        while (job := self.store.next_job(-1001)) is not None:
+            await self.service.process(job)
 
     async def test_success_records_id_only_after_submit_and_persists_sending_before_click(self):
         async def submit():
@@ -218,6 +228,40 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                 await self.service.run()
         self.publisher.close_idle.assert_awaited_once()
 
+    async def test_browser_opened_for_startup_check_closes_when_nothing_is_due(self):
+        # Before: it stayed open, in front, until the first post was sent.
+        waits = AsyncMock(side_effect=[None, None, asyncio.CancelledError])
+        with patch('forwarder.wait_signal', new=waits):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.service.run()
+        self.assertEqual(waits.await_count, 3)
+        self.publisher.close_idle.assert_awaited_once()  # Not again on every idle tick.
+        self.publisher.submit.assert_not_awaited()
+
+    async def test_browser_closes_during_a_long_retry_wait_and_not_a_short_one(self):
+        for delay, closes in ((20, 0), (3600, 1)):
+            with self.subTest(delay=delay):
+                self.publisher.close_idle.reset_mock()
+                self.service.browser_in_use = True
+                job = self.add_job(delay)
+                self.store.update(job, 'pending', error='not ready', next_attempt=time.time() + delay)
+                with patch('forwarder.wait_signal', new=AsyncMock(side_effect=asyncio.CancelledError)):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await self.service.run()
+                self.assertEqual(self.publisher.close_idle.await_count, closes)
+                self.publisher.prepare.assert_not_awaited()
+                self.store.update(job, 'sent', tweet_id='1')
+
+    async def test_browser_closed_while_idle_is_closed_again_after_the_next_delivery(self):
+        with patch('forwarder.wait_signal', new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.service.run()
+            self.add_job()
+            with self.assertRaises(asyncio.CancelledError):
+                await self.service.run()
+        self.assertEqual(self.store.counts(), {'sent': 1})
+        self.assertEqual(self.publisher.close_idle.await_count, 2)
+
     async def test_browser_stays_open_while_an_album_is_still_collecting(self):
         await self.service.process(self.add_job())
         self.store.ingest(-1001, SimpleNamespace(id=2, message='album', photo=True, video=False, grouped_id=42))
@@ -238,7 +282,6 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 await self.service.process(job)
         self.assertEqual(self.store.get(-1001, 1)['state'], 'sending')
-        self.assertFalse(self.service.sent_since_idle)
         self.publisher.close_idle.assert_not_awaited()
 
     async def test_publish_timeout_is_saved_for_review_and_stops_worker(self):
@@ -358,6 +401,101 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.publisher.request_restart.call_count, attempt // 3)
         self.assertEqual(self.store.get(-1001, 1)['state'], 'pending')
         self.publisher.submit.assert_not_awaited()
+
+    async def test_over_long_text_is_posted_as_a_thread_of_replies(self):
+        self.add_job(text=LONG_TEXT)
+        self.add_job(2)
+        self.publisher.submit.side_effect = ['801', '802', '803', '900']
+        with self.assertLogs('forwarder', 'INFO') as logs:
+            await self.post_thread()
+        calls = self.publisher.prepare.await_args_list
+        self.assertEqual(len(calls), 4)
+        texts = [call.args[0] for call in calls[:3]]
+        self.assertEqual(''.join(texts), LONG_TEXT)
+        self.assertTrue(all(weighted_length(text) <= MAX_WEIGHT for text in texts))
+        # Each part answers the one before it; only the first stands alone.
+        self.assertEqual([call.kwargs for call in calls], [{}, {'reply_to': '801'}, {'reply_to': '802'}, {}])
+        self.assertEqual(calls[3].args, ('hello', None))
+        self.assertEqual(self.store.get(-1001, 1)['state'], 'sent')
+        self.assertEqual(self.store.get(-1001, 1)['tweet_id'], '801')
+        self.assertEqual([row['tweet_id'] for row in self.store.thread(self.store.get(-1001, 1))],
+                         ['801', '802', '803'])
+        self.assertEqual(self.store.get(-1001, 2)['tweet_id'], '900')
+        output = '\n'.join(logs.output)
+        self.assertIn('thread of 3 parts', output)
+        self.assertIn('thread part 3/3 sent', output)
+
+    async def test_thread_part_waits_in_order_and_resets_retry_count(self):
+        self.add_job(text=LONG_TEXT)
+        self.add_job(2)
+        self.publisher.submit.side_effect = ['801']
+        await self.service.process(self.store.next_job(-1001))
+        job = self.store.get(-1001, 1)
+        self.assertEqual((job['state'], job['attempts'], job['next_attempt']), ('pending', 0, 0))
+        self.assertIsNone(job['tweet_id'])
+        # The rest of the thread goes before the next message.
+        self.assertEqual(self.store.next_job(-1001)['message_id'], 1)
+
+    async def test_restart_continues_saved_thread_without_reposting_or_resplitting(self):
+        self.add_job(text=LONG_TEXT)
+        self.publisher.submit.side_effect = ['801']
+        await self.service.process(self.store.next_job(-1001))
+        self.store.recover()
+        parts = [row['text'] for row in self.store.thread(self.store.get(-1001, 1))]
+        self.publisher.prepare.reset_mock()
+        self.publisher.submit.side_effect = ['802', '803']
+        service = Forwarder(self.publisher, self.telegram, "entity", -1001, self.store)
+        with patch('forwarder.split_post', side_effect=AssertionError('plan is saved')):
+            while (job := self.store.next_job(-1001)) is not None:
+                await service.process(job)
+        self.assertEqual([call.args[0] for call in self.publisher.prepare.await_args_list], parts[1:])
+        self.assertEqual(self.store.get(-1001, 1)['state'], 'sent')
+
+    async def test_unconfirmed_thread_part_stops_then_mark_sent_continues_with_next_part(self):
+        self.add_job(text=LONG_TEXT)
+        self.publisher.submit.side_effect = ['801', BrowserAttention('no permalink')]
+        await self.service.process(self.store.next_job(-1001))
+        with self.assertRaisesRegex(NeedsAttention, 'thread part 2/3'):
+            await self.service.process(self.store.next_job(-1001))
+        job = self.store.get(-1001, 1)
+        self.assertEqual(job['state'], 'uncertain')
+        self.assertIn('thread part 2/3', job['last_error'])
+        self.assertEqual(self.store.mark_sent(job, '802'), (2, 3))
+        self.publisher.submit.side_effect = ['803']
+        await self.post_thread()
+        self.assertEqual(self.publisher.prepare.await_args.kwargs, {'reply_to': '802'})
+        self.assertEqual(self.store.get(-1001, 1)['tweet_id'], '801')
+        self.assertEqual(self.store.get(-1001, 1)['state'], 'sent')
+
+    async def test_retry_after_unconfirmed_part_reposts_only_that_part(self):
+        self.add_job(text=LONG_TEXT)
+        self.publisher.submit.side_effect = ['801', BrowserAttention('no permalink')]
+        await self.service.process(self.store.next_job(-1001))
+        with self.assertRaises(NeedsAttention):
+            await self.service.process(self.store.next_job(-1001))
+        self.store.retry(-1001, 1)
+        self.publisher.prepare.reset_mock()
+        self.publisher.submit.side_effect = ['802', '803']
+        await self.post_thread()
+        self.assertEqual([call.kwargs for call in self.publisher.prepare.await_args_list],
+                         [{'reply_to': '801'}, {'reply_to': '802'}])
+
+    async def test_short_text_is_one_post_without_a_thread(self):
+        await self.service.process(self.add_job(text="中" * 140))
+        self.assertEqual(self.publisher.prepare.await_args.args, ("中" * 140, None))
+        self.assertEqual(self.store.thread(self.store.get(-1001, 1)), [])
+
+    async def test_text_x_still_counts_too_long_is_skipped_without_stopping(self):
+        self.publisher.prepare.side_effect = [PostTooLong('X counts the text as too long (-3 characters left)'), None]
+        first = self.add_job()
+        self.add_job(2)
+        with self.assertLogs('forwarder', 'ERROR'):
+            await self.service.process(first)
+        self.assertEqual(self.store.get(-1001, 1)['state'], 'failed')
+        self.assertIn('too long', self.store.get(-1001, 1)['last_error'])
+        self.publisher.submit.assert_not_awaited()
+        await self.service.process(self.store.next_job(-1001))
+        self.assertEqual(self.store.get(-1001, 2)['state'], 'sent')
 
     async def test_media_download_failure_retries_without_posting(self):
         self.telegram.get_messages = AsyncMock(side_effect=OSError("offline"))
@@ -508,6 +646,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.publisher.start.assert_awaited_once_with(allow_login=not background)
             service.initialize_history.assert_awaited_once()
             service.run.assert_awaited_once()
+        # Stopping never leaves the dedicated browser behind.
+        self.assertEqual(self.publisher.shutdown.await_count, 2)
 
     async def test_failed_startup_login_never_starts_forwarding(self):
         config = configparser.ConfigParser()
@@ -584,6 +724,32 @@ class ManagementTests(unittest.TestCase):
             store = DeliveryStore(state / "deliveries.sqlite3")
             try:
                 self.assertEqual(store.get(-1001, 1)["tweet_id"], "999")
+            finally:
+                store.close()
+
+    def test_mark_sent_inside_a_thread_records_that_part_and_keeps_the_rest_queued(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            state.mkdir()
+            store = DeliveryStore(state / "deliveries.sqlite3")
+            store.initialize(-1001, 0)
+            store.ingest(-1001, message(text=LONG_TEXT))
+            job = store.batch_job(store.get(-1001, 1))
+            store.plan_thread(job, ["one", "two", "three"])
+            store.record_part(job, 0, "801")
+            store.update(job, "uncertain")
+            store.close()
+            with patch("forwarder.BASE_DIR", directory), patch("forwarder.configure_logging"), \
+                 patch("forwarder.main") as run, \
+                 patch("sys.argv", ["forwarder.py", "--mark-sent=-1001:1", "--tweet-id=802"]):
+                with self.assertLogs("forwarder", "INFO") as logs:
+                    self.assertEqual(cli(), 0)
+                run.assert_not_called()
+            self.assertIn("Thread part 2/3", "\n".join(logs.output))
+            store = DeliveryStore(state / "deliveries.sqlite3")
+            try:
+                self.assertEqual(store.get(-1001, 1)["state"], "pending")
+                self.assertEqual([row["tweet_id"] for row in store.thread(store.get(-1001, 1))], ["801", "802", None])
             finally:
                 store.close()
 

@@ -87,6 +87,28 @@ class AlbumTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([self.store.get(-1001, i)['tweet_id'] for i in range(1, 11)],
                          ['900'] * 4 + ['901'] * 4 + ['902'] * 2)
 
+    async def test_long_caption_thread_carries_media_on_first_part_and_photos_reply_to_it(self):
+        caption = '字' * 400
+        self.ingest(*(photo(i, text=caption if i == 1 else '') for i in range(1, 6)))
+        self.ready()
+        uploaded = []
+        async def prepare(text, paths, **kwargs):
+            files = [Path(path).read_text() for path in paths] if isinstance(paths, list) else \
+                [Path(paths).read_text()] if paths else []
+            uploaded.append((len(text), files, kwargs))
+        self.publisher.prepare.side_effect = prepare
+        self.publisher.submit.side_effect = ['801', '802', '803', '900']
+        while self.store.next_job(-1001):
+            await self.service.process(self.store.next_job(-1001))
+        self.assertEqual(uploaded, [(140, ['1', '2', '3', '4'], {}),
+                                    (140, [], {'reply_to': '801'}),
+                                    (120, [], {'reply_to': '802'}),
+                                    (0, ['5'], {'reply_to': '801'})])
+        self.assertEqual([self.store.get(-1001, i)['tweet_id'] for i in range(1, 6)], ['801'] * 4 + ['900'])
+        self.assertEqual(self.store.counts(), {'sent': 5})
+        # Telegram media is downloaded only for the posts that carry it.
+        self.assertEqual(self.telegram.get_messages.await_count, 5)
+
     async def test_restart_after_main_post_only_sends_remaining_photo(self):
         self.ingest(*(photo(i) for i in range(1, 6)))
         self.ready()
