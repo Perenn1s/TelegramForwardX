@@ -600,7 +600,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         config = configparser.ConfigParser()
         config.read_dict({"Settings": {"proxy_mode": "off"},
                           "Telegram": {"Telegram_CHANNEL_USERNAME": "invalid"}})
-        telegram = Mock(start=AsyncMock(), disconnect=AsyncMock(),
+        telegram = Mock(start=AsyncMock(), connect=AsyncMock(), disconnect=AsyncMock(),
                         get_input_entity=AsyncMock(side_effect=ValueError("invalid channel")))
         with patch("forwarder.read_config", return_value=config), \
              patch("forwarder.resolve_proxy", return_value=None), \
@@ -616,7 +616,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         config = configparser.ConfigParser()
         config.read_dict({"Settings": {"proxy_mode": "off"}})
         telegram = Mock(connect=AsyncMock(), disconnect=AsyncMock(),
-                        is_user_authorized=AsyncMock(return_value=False))
+                        get_me=AsyncMock(return_value=None))
         with patch("forwarder.read_config", return_value=config), \
              patch("forwarder.resolve_proxy", return_value=None), \
              patch("forwarder.BrowserPublisher", return_value=self.publisher), \
@@ -626,14 +626,17 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         telegram.start.assert_not_called()
 
     async def test_startup_login_continues_directly_into_normal_workflow(self):
+        class Stop(Exception):
+            """Ends the test: forwarding itself has no normal end."""
         config = configparser.ConfigParser()
         config.read_dict({'Settings': {}, 'Telegram': {'Telegram_CHANNEL_USERNAME': '-1001'}})
         for background in (False, True):
             telegram = Mock(start=AsyncMock(), connect=AsyncMock(), disconnect=AsyncMock(),
-                            is_user_authorized=AsyncMock(return_value=True),
+                            get_me=AsyncMock(return_value='me'),
                             get_input_entity=AsyncMock(return_value='entity'),
                             run_until_disconnected=AsyncMock())
-            service = Mock(initialize_history=AsyncMock(), run=AsyncMock(), watch_history=AsyncMock())
+            service = Mock(initialize_history=AsyncMock(), run=AsyncMock(side_effect=Stop),
+                           watch_history=AsyncMock(), telegram=telegram, entity='entity', unconfirmed=None)
             self.publisher.start.reset_mock()
             with patch('forwarder.read_config', return_value=config), \
                  patch('forwarder.resolve_proxy', return_value=None), \
@@ -641,7 +644,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                  patch('forwarder.BrowserPublisher', return_value=self.publisher), \
                  patch('forwarder.utils.get_peer_id', return_value=-1001), \
                  patch('forwarder.Forwarder', return_value=service):
-                with self.assertRaises(ConnectionError):
+                with self.assertRaises(Stop):
                     await main(self.store, non_interactive=background)
             self.publisher.start.assert_awaited_once_with(allow_login=not background)
             service.initialize_history.assert_awaited_once()
@@ -652,7 +655,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_startup_login_never_starts_forwarding(self):
         config = configparser.ConfigParser()
         config.read_dict({'Settings': {}, 'Telegram': {'Telegram_CHANNEL_USERNAME': '-1001'}})
-        telegram = Mock(start=AsyncMock(), disconnect=AsyncMock(), get_input_entity=AsyncMock())
+        telegram = Mock(start=AsyncMock(), connect=AsyncMock(), disconnect=AsyncMock(), get_input_entity=AsyncMock())
         self.publisher.start.side_effect = BrowserAttention('login timeout')
         with patch('forwarder.read_config', return_value=config), \
              patch('forwarder.resolve_proxy', return_value=None), \

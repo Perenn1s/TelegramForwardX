@@ -16,8 +16,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from playwright.async_api import async_playwright
 
-from browser_publisher import (BrowserPublisher, BrowserSettings, BrowserAttention, ComposerNotReady, PostLimitReached,
-                               PostTooLong, composer_text_matches, timeout_reason)
+from browser_publisher import (BrowserPublisher, BrowserSettings, BrowserAttention, BrowserUnavailable, ComposerNotReady,
+                               PostLimitReached, PostTooLong, composer_text_matches, timeout_reason)
 from local_storage import DIAGNOSTICS_KEEP, diagnostics_dir, prune_diagnostics
 from manual_browser import browser_executable, current_endpoint, open_browser, saved_endpoint
 
@@ -232,6 +232,18 @@ class BrowserUITests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.browser.close()
         await self.runtime.stop()
+
+    async def test_network_loss_before_the_click_is_retried_once_it_is_back(self):
+        offline = lambda route: route.abort('internetdisconnected')
+        context = self.page.context
+        await context.route('**/*', offline)
+        with self.assertRaisesRegex(BrowserUnavailable, 'ERR_INTERNET_DISCONNECTED'):
+            await self.publisher.prepare('hello')
+        self.assertFalse(self.publisher.keep_page)
+        await context.unroute('**/*', offline)
+        await self.publisher.prepare('hello')
+        self.assertEqual(await self.publisher.submit(), '123')
+        self.assertEqual(self.publish_clicks, 1)
 
     async def clicks(self):
         """Publish clicks on the test tab, even if a failed draft's tab was closed."""

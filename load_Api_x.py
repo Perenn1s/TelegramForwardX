@@ -22,16 +22,20 @@ def read_config():
     return config
 
 
-def create_telegram(config, proxy=None):
+def create_telegram(config, proxy=None, session=None):
     # The session file sits in the (maybe cloud-synced) program folder, so it
     # is written only when the login or the cached chats actually change.
+    # Reconnecting passes the session in use, which needs no file at all.
     return TelegramClient(
-        SyncFriendlySession(os.path.join(BASE_DIR, "meme_bot_session.session")),
+        session or SyncFriendlySession(os.path.join(BASE_DIR, "meme_bot_session.session")),
         config.getint("Telegram", "Telegram_API_ID"),
         config.get("Telegram", "Telegram_API_HASH"),
         proxy=proxy.telegram() if proxy else None,
         timeout=10, connection_retries=3, request_retries=3,
-        retry_delay=5, flood_sleep_threshold=60)
+        retry_delay=5, flood_sleep_threshold=60,
+        # Otherwise trouble at Telegram's end surfaces as a bare ValueError,
+        # which cannot be told from a mistake in config.ini.
+        raise_last_call_error=True)
 
 
 async def main(check_proxy_only=False):

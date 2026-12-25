@@ -13,7 +13,7 @@ from contextlib import suppress
 
 import requests
 from telethon import events, utils
-from telethon.errors import FloodWaitError, ServerError, RpcCallFailError
+from telethon.errors import FloodWaitError, ServerError, TimedOutError
 
 from delivery_store import AlreadyRunning, DeliveryStore, data_directory, instance_lock
 from local_storage import (MEDIA_PREFIX, clean_stale_media, clean_stale_runtimes, media_temp_dir,
@@ -32,6 +32,18 @@ POST_LIMIT_RETRY_SECONDS = 3600
 RESTART_BROWSER_EVERY = 3
 # The browser is closed whenever the next attempt is further away than this.
 BROWSER_IDLE_SECONDS = 30
+# The network, the proxy or Telegram itself has a problem that passes by itself.
+TELEGRAM_DOWN = (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError,
+                 FloodWaitError, ServerError, TimedOutError)
+# A dead proxy or tunnel can accept a connection and never answer. Connecting
+# itself takes up to a minute, including Telethon's own retries.
+CONNECT_TIMEOUT_SECONDS = 180
+# While Telegram is out of reach, pause at most this long between attempts.
+OFFLINE_RETRY_SECONDS = 60
+# A long outage is logged this often: the log may be in a cloud-synced folder.
+OFFLINE_REPORT_SECONDS = 1800
+# After a connection that lasted this long, the pauses start short again.
+STABLE_SECONDS = 60
 
 
 class NeedsAttention(RuntimeError):
@@ -49,6 +61,48 @@ async def wait_signal(signal, timeout):
         await asyncio.wait_for(signal.wait(), timeout=max(0.05, timeout))
 
 
+class Outage:
+    """Paces reconnecting to Telegram and logs an outage, not every attempt."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.failures = 0
+        self.connected = self.since = self.reported = None
+
+    def failed(self, error):
+        """Note a lost connection or a failed attempt; returns the pause before the next."""
+        now = self.clock()
+        if self.connected is not None and now - self.connected >= STABLE_SECONDS:
+            self.failures = 0
+        self.connected = None
+        self.failures += 1
+        if self.since is None:
+            self.since = self.reported = now
+            log.warning("Telegram cannot be reached (%s: %s). MemeBot keeps running, reconnects by itself and then "
+                        "catches up on the messages posted meanwhile.", type(error).__name__, error)
+        elif now - self.reported >= OFFLINE_REPORT_SECONDS:
+            self.reported = now
+            log.warning("Telegram still cannot be reached after %.0f min (%s); still trying.",
+                        (now - self.since) / 60, type(error).__name__)
+        self.telethon_warnings(False)
+        if isinstance(error, FloodWaitError):
+            return failure_delay(error, self.failures)
+        return min(OFFLINE_RETRY_SECONDS, failure_delay(error, self.failures))
+
+    def restored(self):
+        self.connected = self.clock()
+        if self.since is not None:
+            log.info("Telegram reconnected after %.0f min; catching up from the saved position.",
+                     (self.connected - self.since) / 60)
+            self.since = None
+        self.telethon_warnings(True)
+
+    @staticmethod
+    def telethon_warnings(shown):
+        # Telethon warns about every single attempt: one line per 15 seconds.
+        logging.getLogger("telethon.network").setLevel(logging.NOTSET if shown else logging.ERROR)
+
+
 class Forwarder:
     def __init__(self, publisher, telegram, entity, channel_id, store):
         self.publisher = publisher
@@ -59,6 +113,8 @@ class Forwarder:
         # Startup opened the browser to verify the login; it is closed again
         # as soon as nothing is due.
         self.browser_in_use = True
+        # Set when a post interrupted by a lost connection ended unconfirmed.
+        self.unconfirmed = None
 
     async def on_message(self, event):
         # History ingestion alone owns the durable cursor. An out-of-order live
@@ -124,7 +180,8 @@ class Forwarder:
         if isinstance(error, BrowserUnavailable):
             delay = failure_delay(error, job['attempts'] + 1)
             self.store.update(job, 'pending', error=error, next_attempt=time.time() + delay)
-            log.warning('Delivery %s saved: browser disconnected before publishing. Reconnecting in %ss.', key, delay)
+            log.warning('Delivery %s saved: the browser or X became unreachable before publishing. Retrying in %ss. %s',
+                        key, delay, error)
             return
         if isinstance(error, ComposerNotReady):
             # X loaded too slowly (e.g. right after launch); nothing was typed
@@ -146,7 +203,7 @@ class Forwarder:
         if isinstance(error, BrowserAttention):
             self.store.update(job, "failed", error=error)
             raise NeedsAttention(f"Delivery {key}: before publish click: {error}") from error
-        if isinstance(error, (requests.RequestException, OSError, FloodWaitError, ServerError, RpcCallFailError)):
+        if isinstance(error, (requests.RequestException, *TELEGRAM_DOWN)):
             delay = failure_delay(error, job["attempts"] + 1)
             self.store.update(job, "pending", error=error, next_attempt=time.time() + delay)
             log.warning("Delivery %s failed (%s); saved for retry in %.0fs",
@@ -245,8 +302,10 @@ class Forwarder:
                     await asyncio.shield(sending)
                 except asyncio.CancelledError:
                     # Finish recording the outcome before closing SQLite.
-                    with suppress(NeedsAttention):
+                    try:
                         await sending
+                    except NeedsAttention as unconfirmed:
+                        self.unconfirmed = unconfirmed
                     raise
         except (NeedsAttention, sqlite3.Error):
             raise
@@ -290,55 +349,102 @@ class Forwarder:
             await self.publisher.close_idle()
 
 
+async def open_channel(telegram, config, *, ask_login):
+    """Connect, check the login and look up the channel."""
+    await asyncio.wait_for(telegram.connect(), CONNECT_TIMEOUT_SECONDS)
+    if ask_login:
+        await telegram.start()  # May wait for a person to type the login code.
+    # Not is_user_authorized(): it also says no when Telegram merely has
+    # trouble answering, and nobody may be there to restart MemeBot.
+    elif await asyncio.wait_for(telegram.get_me(), CONNECT_TIMEOUT_SECONDS) is None:
+        raise NeedsAttention("Telegram login required. Run MemeBot.exe --login (or python load_Api_x.py) first.")
+    channel = config.get("Telegram", "Telegram_CHANNEL_USERNAME").strip()
+    if channel.lstrip("-").isdigit():
+        channel = int(channel)
+    entity = await asyncio.wait_for(telegram.get_input_entity(channel), CONNECT_TIMEOUT_SECONDS)
+    return entity, utils.get_peer_id(entity)
+
+
+async def open_browser_at_startup(publisher, allow_login):
+    failures = 0
+    while True:
+        try:
+            return await publisher.start(allow_login=allow_login)
+        except BrowserUnavailable as error:
+            failures += 1
+            delay = failure_delay(error, failures)
+            log.warning('Browser or X unreachable during startup; retrying in %ss. %s', delay, error)
+            await publisher.close()
+            await asyncio.sleep(delay)
+
+
+async def forward(service, outage):
+    """Forward until the connection to Telegram ends and return what ended it.
+
+    Anything else that stops forwarding is raised: it does not pass by itself.
+    """
+    telegram = service.telegram
+    try:
+        await service.initialize_history()
+    except TELEGRAM_DOWN as error:
+        return error
+    outage.restored()
+    log.info("Listening to channel %s; saved deliveries: %s", service.channel_id, service.store.counts())
+    telegram.add_event_handler(service.on_message, events.NewMessage(chats=service.entity))
+    sending = asyncio.create_task(service.run())
+    receiving = [asyncio.create_task(service.watch_history()),
+                 asyncio.create_task(telegram.run_until_disconnected())]
+    try:
+        await asyncio.wait([sending, *receiving], return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        telegram.remove_event_handler(service.on_message)
+        for task in (sending, *receiving):
+            task.cancel()
+        # A post being sent right now is finished and recorded first.
+        results = await asyncio.gather(sending, *receiving, return_exceptions=True)
+    errors = [error for error in results if isinstance(error, Exception)]  # Not the cancellations.
+    if service.unconfirmed:
+        raise service.unconfirmed
+    for error in errors:
+        if error is results[0] or not isinstance(error, TELEGRAM_DOWN):
+            raise error
+    return errors[0] if errors else ConnectionError("Telegram closed the connection")
+
+
 async def main(store, non_interactive=False):
     config = read_config()
     proxy = await asyncio.to_thread(resolve_proxy, config["Settings"])
     publisher = BrowserPublisher(BASE_DIR, BrowserSettings.from_config(config), proxy)
-    telegram = create_telegram(config, proxy)
-    tasks = []
-    service = None
+    outage = Outage()
+    session = None
+    logged_in = browser_checked = False
     try:
-        if non_interactive:
-            await telegram.connect()
-            if not await telegram.is_user_authorized():
-                raise NeedsAttention("Telegram login required. Run MemeBot.exe --login (or python load_Api_x.py) first.")
-        else:
-            await telegram.start()
-        channel = config.get("Telegram", "Telegram_CHANNEL_USERNAME").strip()
-        if channel.lstrip("-").isdigit():
-            channel = int(channel)
-        entity = await telegram.get_input_entity(channel)
-        channel_id = utils.get_peer_id(entity)
         while True:
+            # Telethon gives up for good after a few minutes offline, so every
+            # connection gets a new client, as a restart would. The session
+            # stays in memory: a login never depends on reading the file again.
+            telegram = create_telegram(config, proxy, session)
+            session = telegram.session
             try:
-                await publisher.start(allow_login=not non_interactive)
-                break
-            except BrowserUnavailable:
-                log.warning('Browser connection interrupted during startup; retrying in 5s.')
-                await publisher.close()
-                await asyncio.sleep(5)
-        service = Forwarder(publisher, telegram, entity, channel_id, store)
-        telegram.add_event_handler(service.on_message, events.NewMessage(chats=entity))
-        await service.initialize_history()
-        log.info("Listening to channel %s; saved deliveries: %s", channel_id, store.counts())
-        tasks = [asyncio.create_task(service.run()), asyncio.create_task(service.watch_history()),
-                 asyncio.create_task(telegram.run_until_disconnected())]
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            task.result()
-        raise ConnectionError("Telegram disconnected; saved progress will resume on restart")
-    finally:
-        if service:
-            telegram.remove_event_handler(service.on_message)
-        for task in tasks:
-            task.cancel()
-        try:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        finally:
-            try:
-                await telegram.disconnect()
+                try:
+                    entity, channel_id = await open_channel(
+                        telegram, config, ask_login=not (non_interactive or logged_in))
+                except TELEGRAM_DOWN as error:
+                    lost = error
+                else:
+                    logged_in = True
+                    if not browser_checked:
+                        await open_browser_at_startup(publisher, allow_login=not non_interactive)
+                        browser_checked = True
+                    lost = await forward(Forwarder(publisher, telegram, entity, channel_id, store), outage)
             finally:
-                await publisher.shutdown()
+                await telegram.disconnect()
+            # Nothing is sent while offline; the next delivery reopens it.
+            await publisher.shutdown()
+            await asyncio.sleep(outage.failed(lost))
+    finally:
+        outage.telethon_warnings(True)
+        await publisher.shutdown()
 
 
 def current_settings():

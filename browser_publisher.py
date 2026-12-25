@@ -39,6 +39,11 @@ POST_SETTLE_SECONDS = 5
 # Lines of Playwright's call log that say what kept an element from being used.
 BLOCKER = re.compile(r"intercepts pointer events|not visible|not enabled|not stable|outside of the viewport"
                      r"|detached|waiting for")
+# The browser itself says X cannot be reached. Right after an outage Windows may
+# still be switching between cable and Wi-Fi, just when the saved posts are due.
+NETWORK_ERROR = re.compile(r"net::ERR_(?:INTERNET_DISCONNECTED|NETWORK_\w+|NAME_\w+|DNS_\w+|ADDRESS_UNREACHABLE"
+                           r"|CONNECTION_\w+|TIMED_OUT|EMPTY_RESPONSE|PROXY_CONNECTION_FAILED"
+                           r"|TUNNEL_CONNECTION_FAILED|SOCKS_CONNECTION_\w+)")
 # A browser that has closed needs a moment to release its port and profile.
 BROWSER_EXIT_SECONDS = 20
 # X moves the profile link (our account check) into "More" in short or narrow
@@ -87,7 +92,7 @@ class ComposerNotReady(BrowserAttention):
 
 
 class BrowserUnavailable(BrowserAttention):
-    """Browser/tab disconnected before any publish click; safe to retry."""
+    """Browser/tab or X unreachable before any publish click; safe to retry."""
 
 
 @dataclass(frozen=True)
@@ -154,6 +159,12 @@ def timeout_reason(error):
         if BLOCKER.search(line):
             return line[:240]
     return ""
+
+
+def network_error(error):
+    """The browser's own code for not reaching X, e.g. net::ERR_NETWORK_CHANGED."""
+    found = NETWORK_ERROR.search(str(error))
+    return found[0] if found else ""
 
 
 def composer_text_matches(actual, expected):
@@ -229,6 +240,10 @@ class BrowserPublisher:
         except PlaywrightError as error:
             if self.page is not None and self.is_disconnected():
                 raise BrowserUnavailable('Browser closed during startup; no publish click was made.') from error
+            if code := network_error(error):
+                self.keep_page = False
+                await self.close()
+                raise BrowserUnavailable(f'X could not be reached ({code}); no publish click was made.') from error
             raise BrowserAttention("Cannot open X or verify login. Install Edge/Chrome, close any other MemeBot browser, "
                                    "then run MemeBot.exe --login-x. Complete login/checkpoints in that window.") from error
 
@@ -266,6 +281,11 @@ class BrowserPublisher:
         except PlaywrightError as error:
             if self.is_disconnected():
                 raise BrowserUnavailable('Browser disconnected while connecting; the saved task can be retried.') from error
+            if code := network_error(error):
+                # X never opened, so there is no login or draft in this window.
+                self.keep_page = False
+                await self.close_browser(wait_for_exit=True)
+                raise BrowserUnavailable(f'X could not be reached ({code}); the saved task can be retried.') from error
             raise BrowserAttention("Cannot connect to the dedicated browser or verify X login. " + (
                 "Complete login in that window, then restart MemeBot or run --login-x." if self.awaiting_login
                 else "Run MemeBot.exe --login-x and complete login in the window it opens.")) from error
@@ -506,6 +526,10 @@ class BrowserPublisher:
         except (PlaywrightError, AssertionError) as error:
             if self.is_disconnected():
                 raise BrowserUnavailable(f'Browser/tab closed during {stage}; no publish click was made.') from error
+            if code := network_error(error):
+                await self.drop_unsent_page()
+                raise BrowserUnavailable(f'X could not be reached during {stage} ({code}); '
+                                         'no publish click was made.') from error
             if isinstance(error, (PlaywrightTimeoutError, AssertionError)):
                 # Slow loading/upload or a passing overlay, before any click:
                 # discard our own unsent draft and let the queue retry later.
