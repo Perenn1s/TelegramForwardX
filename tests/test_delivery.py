@@ -330,6 +330,11 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.service.process(self.add_job())
         self.assertEqual(self.store.get(-1001, 1)['state'], 'pending')
 
+    async def test_account_lost_at_preclick_check_is_retried_not_uncertain(self):
+        self.publisher.submit.side_effect = ComposerNotReady('account not shown before the click')
+        await self.service.process(self.add_job())
+        self.assertEqual(self.store.get(-1001, 1)['state'], 'pending')
+
     async def test_connection_loss_after_click_is_never_retried(self):
         self.publisher.submit.side_effect = ConnectionError('lost after click')
         with self.assertRaises(NeedsAttention):

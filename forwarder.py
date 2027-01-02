@@ -218,7 +218,7 @@ class Forwarder:
             tweet_id = await self.publisher.submit()
             if not isinstance(tweet_id, str) or not tweet_id.isdigit():
                 raise ValueError("Browser returned no valid X post ID")
-        except BrowserUnavailable as error:
+        except (BrowserUnavailable, ComposerNotReady) as error:
             # Emitted only by submit's account check, before invoking click.
             self.record_failure(job, error)
             return

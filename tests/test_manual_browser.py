@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from browser_publisher import BrowserPublisher, BrowserSettings, BrowserUnavailable, BrowserAttention
-from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 from manual_browser import (BACKGROUND_WINDOW, VISIBLE_WINDOW_ARGS, endpoint_file, launch_command, manual_profile,
                             path_size, prune_profile, saved_endpoint, validate_endpoint, open_browser)
 
@@ -478,6 +478,18 @@ class BackgroundWindowTests(unittest.IsolatedAsyncioTestCase):
                 await p.start_manual()
             self.assertEqual(p.opened, [True])
             self.assertFalse(p.awaiting_login)
+
+    async def test_unattended_start_without_the_account_closes_the_browser_and_is_retried(self):
+        # Slow, or X changed its layout: no sign-in page was shown, so this must not stop MemeBot.
+        with tempfile.TemporaryDirectory() as directory:
+            p = self.publisher(directory)
+            p.save_diagnostics = AsyncMock(return_value=' Screenshot: local.png')
+            p.verify_login = AsyncMock(side_effect=PlaywrightTimeoutError('Timeout 45000ms exceeded'))
+            p.close_browser = AsyncMock(return_value=True)
+            with self.assertRaisesRegex(BrowserUnavailable, 'did not show the signed-in account.*Screenshot'):
+                await p.start_manual()
+            p.close_browser.assert_awaited_once_with(wait_for_exit=True)
+            self.assertFalse(p.keep_page)
 
     async def test_repeatedly_unready_x_gets_a_visible_window_until_a_post_succeeds(self):
         with tempfile.TemporaryDirectory() as directory:

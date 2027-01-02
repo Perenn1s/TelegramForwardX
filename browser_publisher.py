@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import async_playwright, Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, expect
 from manual_browser import (BACKGROUND_WINDOW, ZERO_CACHE_ARGS, port_in_use, profile_directory, prune_everything,
@@ -17,18 +17,59 @@ from manual_browser import (BACKGROUND_WINDOW, ZERO_CACHE_ARGS, port_in_use, pro
 from local_storage import diagnostics_dir, migrate_legacy_storage, profile_in_use, prune_diagnostics
 
 log = logging.getLogger(__name__)
-PROFILE_LINK = '[data-testid="AppTabBar_Profile_Link"]'
-EDITOR = '[data-testid="tweetTextarea_0"][contenteditable="true"]'
-POST_BUTTON = '[data-testid="tweetButton"], [data-testid="tweetButtonInline"]'
+# X serves two website clients. The older one marks its controls with
+# data-testid. The one that replaced it for this account on 2026-12-30, between
+# the login check and the composer, has almost none of those: its composer is a
+# dialog with data-composer around a <textarea>. Every selector below names the
+# older client's control first and the newer client's second.
+PROFILE_LINK = ('[data-testid="AppTabBar_Profile_Link"], '
+                'nav a[href^="/"]:not([href^="/i/"]):has([data-icon^="icon-person"])')
+# Inside one composer. Playwright does not count that composer itself as an
+# ancestor there, so the PAGE_ forms, which find every composer, are separate.
+EDITOR = '[data-testid="tweetTextarea_0"][contenteditable="true"], textarea[aria-multiline="true"]'
+PAGE_EDITORS = '[data-testid="tweetTextarea_0"][contenteditable="true"], [data-composer] textarea'
+# A <textarea> keeps what was typed in its value; its innerText stays empty.
+EDITOR_TEXT = 'e => e.value ?? e.innerText'
+EDITOR_TEXTS = 'editors => editors.map(e => e.value ?? e.innerText)'
+# The newer client's only footer button without an aria-label is Post/Reply.
+POST_BUTTON = ('[data-testid="tweetButton"], [data-testid="tweetButtonInline"], '
+               '[data-slot="xds-modal-footer"] button[data-slot="xds-button"]:not([aria-label])')
+FILE_INPUT = 'input[type="file"][data-testid="fileInput"], [data-slot="xds-modal-footer"] input[type="file"]'
+ATTACHMENTS = '[data-testid="attachments"], [data-media-tile]'
+PAGE_ATTACHMENTS = '[data-testid="attachments"], [data-composer] [data-media-tile]'
+ATTACHMENT_PREVIEW = '[data-testid="attachments"] [role="group"], [data-media-tile]'
+REPLY_BUTTON = '[data-testid="reply"], [data-engagement-action="reply"] button'
 # Scope to the visible dialog containing the editor. X can omit aria-modal
 # during rendering; the home timeline's inline editor must never be selected.
-COMPOSER = '[role="dialog"]:visible'
-SAVE_POST_DIALOG = '[data-testid="confirmationSheetDialog"]'
+COMPOSER = '[role="dialog"]:not([data-slot]):visible, [role="dialog"][data-composer]:visible'
+SAVE_POST_DIALOG = ('[data-testid="confirmationSheetDialog"], '
+                    '[role="dialog"][data-slot="xds-modal-surface"]:not([data-composer])')
 SAVE_POST_TITLE = re.compile(r'Save (?:post|Tweet)\?|保存(?:帖子|推文)[？?]?', re.IGNORECASE)
 # X retains both the character counter and a zero-width idle upload bar.
 # Real/indeterminate progress remains blocking; Post must also be enabled.
+# The newer client enables Post while files are still uploading, so there only
+# the <progress> on each preview tells; its footer holds the character counter.
 UPLOAD_PROGRESS = ('[role="progressbar"]:visible:not([data-testid="countdown-circle"] *)'
-                   ':not([aria-valuenow="0"]:has([data-testid="progressBar-bar"][style*="width: 0%"]))')
+                   ':not([data-slot="xds-modal-footer"] *)'
+                   ':not([aria-valuenow="0"]:has([data-testid="progressBar-bar"][style*="width: 0%"])), '
+                   '[data-media-tile] progress')
+# The newer client's "sent" and error messages. Its "View" is a button without
+# a link, so the new post's address is known only once View has been followed.
+TOAST = '[data-sonner-toast]:not([data-removed="true"])'
+SENT_TEXT = re.compile(r"Your posts? (?:was|were) sent|(?:帖子|推文)已?(?:发送|發送|发布|發佈)", re.IGNORECASE)
+VIEW_TEXT = re.compile(r"^\s*(?:View|查看|檢視)\s*$", re.IGNORECASE)
+# The newer client draws the page 2-3 s before its scripts take over (measured);
+# what is typed or clicked before that can be lost. React marks what it runs.
+INTERACTIVE = """e => !e.closest('[data-composer], [data-engagement-action]')
+  || Object.keys(e).some(key => key.startsWith('__react'))"""
+INTERACTIVE_SECONDS = 15
+# Where X sends a visitor who is not signed in, or who must pass a checkpoint.
+SIGNED_OUT_PATH = re.compile(r"^/(?:$|login(?:/|$)|logout(?:/|$)|i/flow/|i/jf/onboarding|account/(?:access|login))")
+SIGNED_OUT_LINK = ('[data-testid="loginButton"]:visible, a[href^="/login"]:visible, a[href*="/i/flow/login"]:visible, '
+                   'a[href*="/i/jf/onboarding"]:visible')
+LOGIN_EXPIRED = "X login expired or a checkpoint appeared. Run MemeBot.exe --login-x."
+# Where "View" in the page's own "sent" message may lead if X omits the handle.
+OWN_STATUS_PATH = re.compile(r"^/i/(?:web/)?status/(\d+)$")
 STATUS_PATH = re.compile(r"^/([A-Za-z0-9_]{1,15})/status/(\d+)(?:/.*)?$")
 # Post is re-checked in short slices, closing suggestions between them, so
 # suggestions that reopen during an upload do not block one long check.
@@ -51,13 +92,15 @@ BROWSER_EXIT_SECONDS = 20
 # mode already launches at this size.
 DESKTOP_VIEWPORT = {"width": 1280, "height": 900}
 MIN_LAYOUT = (1280, 800)
-# X keeps the composer open with this banner and publishes nothing.
-POST_LIMIT = re.compile(r"hit the daily (?:post|tweet) limit|daily (?:post|tweet) limit|每日(?:发帖|推文)(?:数量)?上限|发帖(?:数量)?已达.{0,6}上限",
+# X keeps the composer open with this banner (or toast) and publishes nothing.
+POST_LIMIT = re.compile(r"over the daily limit for sending (?:posts|tweets)|hit the daily (?:post|tweet) limit|daily (?:post|tweet) limit|每日(?:发帖|推文)(?:数量)?上限|发帖(?:数量)?已达.{0,6}上限",
                         re.IGNORECASE)
 # Text over X's limit leaves Post disabled and shows how far over it is as a
 # negative count beside Post, e.g. "-1,009". Returns that count, or null.
 OVER_LIMIT_COUNT = r"""root => {
-  for (const element of root.querySelectorAll('*')) {
+  // The newer client repeats the typed text and the parent post outside its footer.
+  const scope = root.querySelector('[data-slot="xds-modal-footer"]') || root;
+  for (const element of scope.querySelectorAll('*')) {
     // Not the text being typed, nor the post being replied to.
     if (element.children.length || element.closest('[contenteditable="true"], [data-testid="tweetText"]')) continue;
     const text = element.textContent.trim();
@@ -167,6 +210,11 @@ def network_error(error):
     return found[0] if found else ""
 
 
+def reply_target(url):
+    """The post the newer client's composer replies to, from its address."""
+    return parse_qs(urlsplit(url).query).get("in_reply_to", [""])[0]
+
+
 def composer_text_matches(actual, expected):
     """An empty contenteditable's placeholder <br> renders as one newline."""
     actual = actual.replace("\r\n", "\n")
@@ -190,6 +238,8 @@ class BrowserPublisher:
         self.prepared_text = ""
         # (tab, text) of the post last confirmed, until the next prepare.
         self.just_posted = None
+        # Posts confirmed since the program started; none can confirm another.
+        self.posted_ids = set()
         self.attached_browser = None
         self.keep_page = False
         self.restart_requested = False
@@ -244,6 +294,8 @@ class BrowserPublisher:
                 self.keep_page = False
                 await self.close()
                 raise BrowserUnavailable(f'X could not be reached ({code}); no publish click was made.') from error
+            if isinstance(error, PlaywrightTimeoutError) and not allow_login:
+                raise await self.account_not_shown() from error
             raise BrowserAttention("Cannot open X or verify login. Install Edge/Chrome, close any other MemeBot browser, "
                                    "then run MemeBot.exe --login-x. Complete login/checkpoints in that window.") from error
 
@@ -286,9 +338,24 @@ class BrowserPublisher:
                 self.keep_page = False
                 await self.close_browser(wait_for_exit=True)
                 raise BrowserUnavailable(f'X could not be reached ({code}); the saved task can be retried.') from error
+            if isinstance(error, PlaywrightTimeoutError) and not allow_login:
+                raise await self.account_not_shown() from error
             raise BrowserAttention("Cannot connect to the dedicated browser or verify X login. " + (
                 "Complete login in that window, then restart MemeBot or run --login-x." if self.awaiting_login
                 else "Run MemeBot.exe --login-x and complete login in the window it opens.")) from error
+
+    async def account_not_shown(self):
+        """An unattended start found neither the account nor a sign-in page.
+
+        X was slow or changed its layout; signing in again would not help.
+        Nothing is open to lose, so close the browser and let the queue retry.
+        """
+        screenshot = await self.save_diagnostics("account not shown")
+        self.keep_page = False
+        if not await self.close_browser(wait_for_exit=True):
+            await self.close()
+        return BrowserUnavailable("X did not show the signed-in account in time; no publish click was made. If this "
+                                  f"repeats, X may have changed its website or need a login (--login-x).{screenshot}")
 
     async def attach_manual(self, background):
         await asyncio.to_thread(open_browser, self.state_dir.parent, self.settings, background=background)
@@ -382,9 +449,14 @@ class BrowserPublisher:
             log.info("If X asks you to sign in, complete login/checkpoints in the MemeBot browser. "
                      "Waiting up to %ss. No posts are sent during this check; the selected command continues after verification.",
                      self.settings.login_timeout_seconds)
-        await self.page.locator(PROFILE_LINK).wait_for(
-            state="visible", timeout=(self.settings.login_timeout_seconds if allow_login
-                                       else self.settings.timeout_seconds) * 1000)
+        try:
+            await self.page.locator(PROFILE_LINK).wait_for(
+                state="visible", timeout=(self.settings.login_timeout_seconds if allow_login
+                                           else self.settings.timeout_seconds) * 1000)
+        except PlaywrightTimeoutError as error:
+            if not allow_login and await self.signed_out():
+                raise BrowserAttention(LOGIN_EXPIRED) from error
+            raise
         await self.check_account(bind=allow_login)
         self.keep_page = False
         self.awaiting_login = False
@@ -435,7 +507,20 @@ class BrowserPublisher:
         await self.close()
         await self.start()
 
+    async def signed_out(self):
+        """True only if X itself shows a sign-in page or link.
+
+        A missing account link alone proves nothing: on 2026-12-30 X renamed
+        it, and a signed-in account was reported as an expired login.
+        """
+        try:
+            return (self.is_x_page(self.page) and bool(SIGNED_OUT_PATH.match(urlsplit(self.page.url).path))
+                    or await self.page.locator(SIGNED_OUT_LINK).count() > 0)
+        except PlaywrightError:
+            return False
+
     async def check_account(self, *, bind=False):
+        """Raises Playwright's own timeout if X shows neither account nor sign-in."""
         link = self.page.locator(PROFILE_LINK)
         try:
             await link.wait_for(state="visible")
@@ -443,7 +528,9 @@ class BrowserPublisher:
         except PlaywrightError as error:
             if self.is_disconnected():
                 raise BrowserUnavailable('Browser/tab closed before publishing; delivery remains saved.') from error
-            raise BrowserAttention("X login expired or a checkpoint appeared. Run MemeBot.exe --login-x.") from error
+            if await self.signed_out():
+                raise BrowserAttention(LOGIN_EXPIRED) from error
+            raise
         if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", path):
             raise BrowserAttention("Cannot identify the active X account; website layout may have changed.")
         stored = (json.loads(self.account_file.read_text(encoding="utf-8"))["username"]
@@ -494,15 +581,18 @@ class BrowserPublisher:
                 await self.check_length(composer, stage)
             if media_paths:
                 stage = 'uploading media'
-                await composer.locator('input[type="file"][data-testid="fileInput"]').set_input_files([str(path) for path in media_paths])
-                await composer.locator('[data-testid="attachments"]').first.wait_for(
+                await composer.locator(FILE_INPUT).set_input_files([str(path) for path in media_paths])
+                await composer.locator(ATTACHMENTS).first.wait_for(
                     state="visible", timeout=self.settings.upload_timeout_seconds * 1000)
                 # Wait for upload completion even if X enables Post prematurely.
                 await expect(composer.locator(UPLOAD_PROGRESS)).to_have_count(
                     0, timeout=self.settings.upload_timeout_seconds * 1000)
                 stage = 'checking media previews'
-                await expect(composer.locator('[data-testid="attachments"] [role="group"]')).to_have_count(
+                await expect(composer.locator(ATTACHMENT_PREVIEW)).to_have_count(
                     len(media_paths), timeout=self.settings.upload_timeout_seconds * 1000)
+                # Again, now that every preview (and so every upload) exists.
+                await expect(composer.locator(UPLOAD_PROGRESS)).to_have_count(
+                    0, timeout=self.settings.upload_timeout_seconds * 1000)
             stage = 'waiting for Post button'
             button = composer.locator(POST_BUTTON)
             await expect(button).to_be_enabled(timeout=self.settings.upload_timeout_seconds * 1000)
@@ -511,8 +601,9 @@ class BrowserPublisher:
             stage = 'verifying final post content'
             await self.verify_composer_text(editor, text, stage)
             if media_paths:
-                await expect(composer.locator('[data-testid="attachments"] [role="group"]')).to_have_count(
+                await expect(composer.locator(ATTACHMENT_PREVIEW)).to_have_count(
                     len(media_paths), timeout=self.settings.upload_timeout_seconds * 1000)
+            stage = 'verifying account before posting'
             await self.check_account()
             self.seen_statuses = await self.visible_statuses()
             self.prepared_text = text
@@ -639,9 +730,9 @@ class BrowserPublisher:
         deadline = loop.time() + min(POST_SETTLE_SECONDS, self.settings.timeout_seconds)
         try:
             while True:
-                left = [value for value in await self.page.locator(EDITOR).evaluate_all(
-                    'editors => editors.map(e => e.innerText)') if value.strip()]
-                if not left and not await self.page.locator('[data-testid="attachments"]').count():
+                left = [value for value in await self.page.locator(PAGE_EDITORS).evaluate_all(EDITOR_TEXTS)
+                        if value.strip()]
+                if not left and not await self.page.locator(PAGE_ATTACHMENTS).count():
                     return
                 if loop.time() >= deadline:
                     break
@@ -656,8 +747,9 @@ class BrowserPublisher:
     async def assert_no_draft(self, root):
         # Read a single DOM snapshot, rather than retaining positional locators
         # for editors that X may remove while hydrating the restored home tab.
-        texts = await root.locator(EDITOR).evaluate_all('editors => editors.map(e => e.innerText)')
-        if any(text.strip() for text in texts) or await root.locator('[data-testid="attachments"]').count():
+        editors, attachments = ((PAGE_EDITORS, PAGE_ATTACHMENTS) if root is self.page else (EDITOR, ATTACHMENTS))
+        texts = await root.locator(editors).evaluate_all(EDITOR_TEXTS)
+        if any(text.strip() for text in texts) or await root.locator(attachments).count():
             raise BrowserAttention("X composer contains an existing draft. Clear it manually before retrying.")
 
     async def open_composer(self, *, reply_to=None):
@@ -683,14 +775,21 @@ class BrowserPublisher:
                     stage = 'opening reply to the saved main post'
                     # Use the timestamp permalink, not a quoted post or a reply
                     # elsewhere in the conversation. Ambiguity fails closed.
-                    permalink = f'a[href="/{self.username}/status/{reply_to}"]:has(time)'
+                    permalink = f'a[href="/{self.username}/status/{reply_to}"]'
                     parent = self.page.locator('article[data-testid="tweet"]').filter(
-                        has=self.page.locator(permalink))
+                        has=self.page.locator(f'{permalink}:has(time)')).or_(
+                        self.page.locator('article:not([data-testid])').filter(has=self.page.locator(permalink)))
                     await expect(parent).to_have_count(1)
-                    await parent.locator('[data-testid="reply"]').click()
+                    reply = parent.locator(REPLY_BUTTON)
+                    await self.wait_interactive(reply)
+                    await reply.click()
                 stage = 'waiting for visible composer editor'
                 composer = self.page.locator(COMPOSER).filter(has=self.page.locator(EDITOR))
                 await composer.locator(EDITOR).wait_for(state='visible')
+                await self.wait_interactive(composer.locator(EDITOR))
+                if (reply_to and await composer.and_(self.page.locator('[data-composer]')).count()
+                        and reply_target(self.page.url) != reply_to):
+                    raise BrowserAttention('X opened a reply to a different post; nothing was entered or published.')
                 stage = 'checking composer for a restored draft'
                 await self.assert_no_draft(composer)
                 return composer
@@ -709,8 +808,21 @@ class BrowserPublisher:
                     'No text or media entered and no publish click was made. Check the browser for login or a changed layout.',
                     stage=stage) from error
 
+    async def wait_interactive(self, control):
+        """Wait until X's newer client reacts to this control, not just shows it.
+
+        If React's mark never appears, go on: the text, the previews and Post
+        are all checked again before any click.
+        """
+        deadline = time.monotonic() + min(INTERACTIVE_SECONDS, self.settings.timeout_seconds)
+        while not await control.evaluate(INTERACTIVE):
+            if time.monotonic() >= deadline:
+                log.warning("X's scripts did not report ready in time; continuing with the usual checks.")
+                return
+            await asyncio.sleep(0.1)
+
     async def verify_composer_text(self, editor, text, stage):
-        actual = await editor.inner_text()
+        actual = await editor.evaluate(EDITOR_TEXT)
         if not composer_text_matches(actual, text):
             raise BrowserAttention(
                 f"X composer text differs from the saved message ({stage}; "
@@ -726,7 +838,15 @@ class BrowserPublisher:
         if not self.prepared:
             raise BrowserAttention("No prepared X post")
         self.prepared = False
-        await self.check_account()
+        try:
+            await self.check_account()
+        except PlaywrightTimeoutError as error:
+            # Before the click: discard our own unsent draft, compose it later.
+            screenshot = await self.save_diagnostics("verifying account before click")
+            await self.drop_unsent_page()
+            raise ComposerNotReady("X stopped showing the signed-in account before the publish click. "
+                                   f"The unsent draft was discarded; nothing was posted.{screenshot}",
+                                   stage="verifying account before click") from error
         # No network API interception/replay. Confirm only the visible success
         # toast's View link, never a similar old post in the home timeline.
         composer = self.page.locator(COMPOSER).filter(has=self.page.locator(EDITOR))
@@ -738,10 +858,9 @@ class BrowserPublisher:
             ).evaluate_all("links => links.map(a => a.getAttribute('href'))"):
                 tweet_id = status_id(href, self.username)
                 if tweet_id and tweet_id not in self.seen_statuses:
-                    self.keep_page = False
-                    self.show_window = False
-                    self.just_posted = (self.page, self.prepared_text)
-                    return tweet_id
+                    return self.confirmed(tweet_id)
+            if tweet_id := await self.follow_sent_toast():
+                return self.confirmed(tweet_id)
             # A refused post leaves our own content in the open composer
             # under X's limit banner; a published one closes the composer.
             if await self.post_limit_shown(composer) and await composer.locator(EDITOR).count():
@@ -750,10 +869,41 @@ class BrowserPublisher:
             await asyncio.sleep(0.2)
         raise BrowserAttention("Publish was clicked but no new post permalink was confirmed. Check X before retrying.")
 
-    @staticmethod
-    async def post_limit_shown(composer):
+    def confirmed(self, tweet_id):
+        self.keep_page = False
+        self.show_window = False
+        self.just_posted = (self.page, self.prepared_text)
+        self.posted_ids.add(tweet_id)
+        return tweet_id
+
+    async def follow_sent_toast(self):
+        """The new post's ID from the newer client's "sent" toast, or None.
+
+        Its View button only opens the post: clicking it cannot publish. The
+        address then has to be a post of the pinned account (or X's short form
+        without a handle) neither on the page before nor confirmed earlier.
+        """
+        view = self.page.locator(TOAST).filter(has_text=SENT_TEXT).locator('button').filter(has_text=VIEW_TEXT)
         try:
-            return await composer.filter(has_text=POST_LIMIT).count() > 0
+            if not await view.count():
+                return None
+            await view.first.click(timeout=2000)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                short = OWN_STATUS_PATH.match(urlsplit(self.page.url).path)
+                tweet_id = status_id(self.page.url, self.username) or (short and short[1])
+                if tweet_id:
+                    return None if tweet_id in self.seen_statuses | self.posted_ids else tweet_id
+                await asyncio.sleep(0.1)
+        except PlaywrightTimeoutError:
+            pass  # Still sliding in, or already gone; the caller looks again.
+        return None
+
+    async def post_limit_shown(self, composer):
+        try:
+            # Not the newer composer: it repeats the typed text, and shows the limit as a toast.
+            banner = composer.and_(self.page.locator('[role="dialog"]:not([data-composer])'))
+            return await banner.or_(self.page.locator(TOAST)).filter(has_text=POST_LIMIT).count() > 0
         except PlaywrightError:
             return False
 
@@ -767,6 +917,7 @@ class BrowserPublisher:
         try:
             # An ordinary new tab would bring a background window forward.
             self.page = await (self.new_background_page() if self.background_window else old.context.new_page())
+            self.page.set_default_timeout(self.settings.timeout_seconds * 1000)
             await self.keep_rendering()
             await self.ensure_desktop_layout()
             await self.page.goto('https://x.com/home', wait_until='commit',

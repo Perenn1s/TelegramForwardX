@@ -105,6 +105,72 @@ counted.addEventListener('input', () => setTimeout(() => {
 </script></body>"""
 
 
+# X's newer website client, as captured live on 2027-01-01. It has almost no
+# data-testid; its scripts take over (React's marks) only after the page shows,
+# wiping what was typed before; Post is enabled while files still upload; and
+# "View" in the sent message is a button without a link.
+# Set window.hydrateAfter / uploadTakes (ms), sentText, answer before it runs.
+NEW_CLIENT = """<!doctype html><html><body>
+<nav><a aria-label="Home" href="/home"><svg data-icon="icon-home"></svg></a>
+<a aria-label="Follow" href="/i/connect_people"><svg data-icon="icon-person-plus"></svg></a>
+<a aria-label="Profile" href="/example_user"><svg data-icon="icon-person"></svg>Profile</a></nav>
+<main><div data-composer="v1"><textarea aria-label="inline"></textarea>
+<button data-slot="xds-button" type="button" onclick="window.wrongClick=true"><span>Post</span></button></div></main>
+<!--ARTICLES-->
+<div role="dialog" data-slot="xds-modal-surface" data-composer="v1" id="composer">
+<div data-slot="xds-modal-header"><button data-slot="xds-button" aria-label="Close">x</button>
+<button data-slot="xds-button"><span>Drafts</span></button></div>
+<div data-slot="xds-modal-body"><!--PARENT--><div aria-hidden="true" id="mirror"></div>
+<textarea aria-multiline="true" placeholder="What's happening?"></textarea><ul id="tiles"></ul></div>
+<div data-slot="xds-modal-footer"><button data-slot="xds-button" aria-label="Add media">+</button>
+<input type="file" multiple aria-hidden="true" style="opacity:0">
+<button data-slot="xds-menu-trigger" aria-label="More">...</button>
+<div aria-live="polite" id="left"></div><div role="progressbar" aria-valuenow="270" id="counter">o</div>
+<button data-slot="xds-button" type="button" disabled id="post"><span>Post</span></button></div></div>
+<ol data-sonner-toaster id="toasts"></ol>
+<script>
+window.clicks=0; window.log=[];
+const box=document.querySelector('#composer'), area=box.querySelector('textarea'), post=box.querySelector('#post');
+const files=box.querySelector('input'), tiles=box.querySelector('#tiles');
+const update=()=>{
+  const used=[...area.value].reduce((sum, c) => sum + (c.charCodeAt(0) > 4351 ? 2 : 1), 0);
+  box.querySelector('#left').textContent = used > 280 ? String(280 - used) : '';
+  box.querySelector('#mirror').innerHTML=''; const line=document.createElement('span');
+  line.textContent=area.value; box.querySelector('#mirror').append(line);
+  post.disabled = used > 280 || !(area.value.trim() || tiles.children.length);
+};
+window.toast=(text, label, action)=>{
+  const item=document.createElement('li'); item.setAttribute('data-sonner-toast', ''); item.dataset.removed='false';
+  item.innerHTML='<div data-title=""><span></span><button data-slot="xds-button" type="button"><span></span></button></div>';
+  item.querySelector('span').textContent=text; item.querySelector('button span').textContent=label;
+  item.querySelector('button').onclick=()=>{ action(); item.remove(); };
+  document.querySelector('#toasts').append(item);
+};
+setTimeout(()=>{
+  area.value=''; update();
+  for (const e of document.querySelectorAll('textarea, button')) e['__reactProps$test']={};
+  area.addEventListener('input', update);
+  files.onchange=()=>{ for (const file of files.files) {
+    const tile=document.createElement('li'); tile.dataset.mediaTile=file.name;
+    tile.innerHTML='<img alt="Preview" width="9" height="9"><progress max="100"></progress>'; tiles.append(tile);
+    setTimeout(()=>{ tile.querySelector('progress').remove(); window.log.push('uploaded'); }, window.uploadTakes || 0);
+  } update(); };
+  post.onclick=()=>{
+    window.clicks++; window.log.push('post'); if (window.recordPublishClick) window.recordPublishClick();
+    if (window.answer) return window.answer();
+    box.remove(); history.pushState({}, '', '/home');
+    setTimeout(()=>toast(window.sentText || 'Your post was sent.', 'View',
+      () => history.pushState({}, '', window.sentPath || '/example_user/status/123')), 120);
+  };
+}, window.hydrateAfter || 0);
+</script></body></html>"""
+
+
+def new_client(**settings):
+    values = "".join(f"window.{name}={value};" for name, value in settings.items())
+    return NEW_CLIENT.replace("<html>", f"<html><script>{values}</script>")
+
+
 class ComposerTextTests(unittest.TestCase):
     def test_empty_editor_placeholder(self):
         for actual in ('', '\n', '\r\n'):
@@ -484,10 +550,160 @@ class BrowserUITests(unittest.IsolatedAsyncioTestCase):
             await self.publisher.prepare("new message")
         self.assertEqual(await self.page.locator('[contenteditable]').inner_text(), "")
 
-    async def test_missing_login_blocks_before_typing(self):
+    async def test_sign_in_page_is_reported_as_an_expired_login(self):
+        for html in (FIXTURE.replace('AppTabBar_Profile_Link', 'loginButton'),
+                     FIXTURE.replace('AppTabBar_Profile_Link', 'missing').replace(
+                         '<script>', "<script>history.replaceState({}, '', '/i/jf/onboarding/web?mode=login');", 1)):
+            self.html = html
+            with self.subTest(html=html[:120]), self.assertRaisesRegex(BrowserAttention, "login expired") as caught:
+                await self.publisher.prepare("new message")
+            self.assertNotIsInstance(caught.exception, ComposerNotReady)
+        self.assertEqual(await self.clicks(), 0)
+
+    async def test_account_link_missing_without_a_sign_in_page_is_retried(self):
+        # Live on 2026-12-30: X renamed the link; "login expired" stopped the program for good.
         self.html = FIXTURE.replace('AppTabBar_Profile_Link', 'missing')
-        with self.assertRaisesRegex(BrowserAttention, "login expired"):
+        with self.assertRaisesRegex(ComposerNotReady, "verifying account in composer"):
             await self.publisher.prepare("new message")
+        self.assertEqual(await self.page.locator('[contenteditable]').inner_text(), "")
+        self.assertFalse(self.publisher.keep_page)
+        self.html = FIXTURE
+        await self.publisher.prepare("new message")
+        self.assertEqual(await self.publisher.submit(), "123")
+
+    async def test_account_lost_just_before_the_click_discards_the_draft_and_retries(self):
+        for html in (FIXTURE, new_client()):
+            with self.subTest(new=html != FIXTURE):
+                self.html = html
+                await self.publisher.prepare("hello")
+                page = self.publisher.page
+                await page.evaluate("document.querySelector('[data-testid=AppTabBar_Profile_Link], nav a[aria-label=Profile]').remove()")
+                with self.assertRaisesRegex(ComposerNotReady, "before the publish click"):
+                    await self.publisher.submit()
+                self.assertEqual(self.publish_clicks, 0)
+                self.assertTrue(page.is_closed(), "our unsent draft must not block the retry")
+
+    def local_files(self, *names):
+        paths = [Path(self.directory.name) / name for name in names]
+        for path in paths:
+            path.write_bytes(b"local fixture")
+        return paths
+
+    async def test_new_client_publishes_text_and_album_once_and_reads_the_id_behind_view(self):
+        self.html = new_client(uploadTakes=400)
+        await self.publisher.prepare("中文 🐈\n\n#meme", self.local_files("one.jpg", "two.jpg"))
+        # Post was enabled all along, so only the previews' progress can tell.
+        self.assertEqual(await self.page.evaluate("window.log"), ["uploaded", "uploaded"])
+        self.assertEqual(await self.page.locator("#composer textarea").input_value(), "中文 🐈\n\n#meme")
+        self.assertEqual(self.publish_clicks, 0)
+        self.assertEqual(await self.publisher.submit(), "123")
+        self.assertEqual(self.publish_clicks, 1)
+        self.assertFalse(await self.page.evaluate("!!window.wrongClick"))
+        self.assertFalse(self.publisher.keep_page)
+
+    async def test_new_client_is_not_typed_into_before_its_scripts_take_over(self):
+        self.html = new_client(hydrateAfter=700)
+        await self.publisher.prepare("typed after the page is live")
+        self.assertEqual(await self.page.locator("#composer textarea").input_value(), "typed after the page is live")
+        self.assertEqual(await self.publisher.submit(), "123")
+
+    async def test_new_client_unfinished_upload_never_publishes(self):
+        self.html = new_client(uploadTakes=60000)
+        with self.assertRaisesRegex(ComposerNotReady, "uploading media"):
+            await self.publisher.prepare("album", self.local_files("one.jpg"))
+        self.assertEqual(self.publish_clicks, 0)
+
+    async def test_new_client_drafts_are_never_overwritten(self):
+        self.html = new_client()
+        await self.page.goto("https://x.com/home")
+        await self.page.locator("main textarea").fill("my unsent draft")
+        with self.assertRaisesRegex(BrowserAttention, "existing draft"):
+            await self.publisher.prepare("queued message")
+        self.assertEqual(await self.page.locator("main textarea").input_value(), "my unsent draft")
+        self.assertEqual(self.publish_clicks, 0)
+
+    async def test_new_client_over_limit_count_is_read_only_beside_post(self):
+        self.html = new_client().replace("<!--PARENT-->", '<div dir="auto"><span>-100</span></div>')
+        await self.publisher.prepare("-5")
+        self.assertTrue(self.publisher.prepared)
+        self.publisher.prepared = self.publisher.keep_page = False
+        await self.publisher.drop_unsent_page()
+        with self.assertRaisesRegex(PostTooLong, "-20 characters left"):
+            await self.publisher.prepare("字" * 150)
+        self.assertEqual(self.publish_clicks, 0)
+
+    async def test_new_client_daily_limit_toast_is_a_refusal_not_an_uncertain_post(self):
+        for text in ("You’ve hit the daily post limit. Subscribe to Plus for higher limits.",
+                     "You are over the daily limit for sending posts."):
+            with self.subTest(text=text):
+                self.html = new_client(answer=f"()=>toast({text!r},'Learn more',()=>{{}})")
+                # The post's own words are repeated in the composer and prove nothing.
+                await self.publisher.prepare("daily post limit")
+                page = self.publisher.page
+                with self.assertRaises(PostLimitReached):
+                    await self.publisher.submit()
+                self.assertTrue(page.is_closed())
+        self.assertEqual(self.publish_clicks, 2)
+
+    async def test_new_client_other_messages_and_known_posts_never_confirm(self):
+        for name, settings in (
+                ("error", {"sentText": "'Something went wrong. Try sending your post again in a minute.'"}),
+                ("another account", {"sentPath": "'/someone_else/status/123'"}),
+                ("not a post", {"sentPath": "'/home'"}),
+                ("confirmed before", {"sentPath": "'/example_user/status/77'"})):
+            with self.subTest(name):
+                self.publisher.posted_ids = {"77"}
+                self.html = new_client(**settings)
+                await self.publisher.prepare("hello")
+                with self.assertRaisesRegex(BrowserAttention, "no new post permalink"):
+                    await self.publisher.submit()
+                self.publisher.keep_page = False
+
+    async def test_new_client_short_address_without_handle_confirms(self):
+        self.html = new_client(sentPath="'/i/status/124'")
+        await self.publisher.prepare("hello")
+        self.assertEqual(await self.publisher.submit(), "124")
+
+    async def test_new_client_reply_goes_to_the_saved_parent(self):
+        self.publisher.username = "example_user"
+        article = ('<article><a href="/example_user/status/{0}">10:56 AM</a><div data-engagement-action="reply">'
+                   '<button onclick="if(!window.ready)return; history.pushState({{}},\'\',\'/compose/post?in_reply_to={1}\');'
+                   'document.querySelector(\'#composer\').hidden=false">Reply</button></div></article>')
+        hide = "<script>document.querySelector('#composer').hidden=true; setTimeout(()=>{window.ready=true}, 400)</script></body>"
+        page = new_client(hydrateAfter=400).replace("</body>", hide)
+        self.html = page.replace("<!--ARTICLES-->", article.format(901, 901) + article.format(900, 900))
+        await self.publisher.prepare("part two", reply_to="900")
+        self.assertIn("in_reply_to=900", self.page.url)
+        self.assertEqual(await self.publisher.submit(), "123")
+        # Anything else than the saved parent stops before typing.
+        self.html = page.replace("<!--ARTICLES-->", article.format(900, 901))
+        with self.assertRaisesRegex(BrowserAttention, "reply to a different post"):
+            await self.publisher.prepare("part three", reply_to="900")
+        self.assertEqual(await self.publisher.page.locator("#composer textarea").input_value(), "")
+        self.assertEqual(self.publish_clicks, 1)
+
+    async def test_new_client_save_sheet_is_closed_without_saving_or_discarding(self):
+        self.html = new_client().replace("</body>", """<script>
+          document.querySelector('#composer input').addEventListener('change', () => {
+            const sheet=document.createElement('div'); sheet.setAttribute('role','dialog'); sheet.dataset.slot='xds-modal-surface';
+            sheet.style='position:fixed;inset:0;z-index:99;background:#fff';
+            sheet.innerHTML='<h2>Save post?</h2><button>Discard</button><button>Save</button>';
+            sheet.onclick=()=>{window.chosen=true}; sheet.onkeydown=e=>{ if(e.key==='Escape') sheet.remove(); };
+            document.body.append(sheet);
+          });</script></body>""")
+        await self.publisher.prepare("hello", self.local_files("one.jpg"))
+        self.assertTrue(self.publisher.prepared)
+        self.assertFalse(await self.page.evaluate("!!window.chosen"))
+        self.assertEqual(await self.publisher.submit(), "123")
+
+    async def test_new_client_sends_a_second_post_right_after_the_first(self):
+        self.html = new_client()
+        await self.publisher.prepare("part one")
+        self.assertEqual(await self.publisher.submit(), "123")
+        self.html = new_client(sentPath="'/example_user/status/125'")
+        await self.publisher.prepare("part two")
+        self.assertEqual(await self.publisher.submit(), "125")
+        self.assertEqual(self.publish_clicks, 2)
 
     async def test_startup_waits_for_manual_login_then_verifies_without_posting(self):
         self.publisher.state_dir.mkdir()
